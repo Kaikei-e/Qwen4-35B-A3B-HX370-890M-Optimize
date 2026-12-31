@@ -1,0 +1,512 @@
+# Original speculative DraftShort & per-request control + server wiring (MIT License, Copyright (c) 2026 Kaikei-e):
+#   - DraftShort (ACT1) toggle around MTP draft decode (works independently of jp-guard)
+#   - Per-request speculative.n_max & p_min API knobs with n_max==0 early-out
+#   - Single-slot (-np 1) & non-sampling ActiveRows guards + OSS user_lang_jp gate on want_active
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 189d4cb4..35eceac7 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3,9 +3,13 @@
+ #include "common.h"
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#ifdef GGML_USE_VULKAN
++#include "ggml-vulkan.h"
++#endif
+ #include "llama.h"
+ #include "../src/llama-ext.h"
+ #include "log.h"
++#include "jp-guard.h"
+ #include "ngram-cache.h"
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+@@ -366,7 +370,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
+-            if (!dp.drafting) {
++            if (!dp.drafting || dp.n_max == 0) {
+                 continue;
+             }
+ 
+@@ -396,6 +400,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+             return;
+         }
+ 
++        // Patch D: clone target jp-guard per drafting seq (advances via tentative draft tokens only)
++        std::vector<std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>> dft_guards;
++        dft_guards.reserve(n_seq);
++        const int32_t dft_n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            const auto & dp = dparams[seq_id];
++            llama_sampler * g = (dp.drafting && dp.n_max != 0 && dp.tgt_jp_guard && common_jp_guard_is_enabled(dp.tgt_jp_guard))
++                ? llama_sampler_clone(dp.tgt_jp_guard) : nullptr;
++            dft_guards.emplace_back(g, llama_sampler_free);
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+@@ -410,6 +425,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+ 
+                 auto * smpl = smpls[seq_id].get();
+ 
++                if (dft_guards[seq_id]) {
++                    common_jp_guard_apply_logits(dft_guards[seq_id].get(), llama_get_logits_ith(ctx_dft, i_batch), dft_n_vocab);
++                }
+                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                 ++i_batch;
+ 
+@@ -425,7 +443,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                const float req_p_min = (dparams.at(seq_id).p_min >= 0.0f) ? dparams.at(seq_id).p_min : params.p_min;
++                if (cur_p->data[0].p < req_p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -433,6 +452,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+                 }
+ 
+                 common_sampler_accept(smpl, id, true);
++                if (dft_guards[seq_id]) {
++                    llama_sampler_accept(dft_guards[seq_id].get(), id);
++                }
+ 
+                 auto & dp = dparams.at(seq_id);
+                 auto & result = *dp.result;
+@@ -889,7 +911,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const int32_t req_n_max = (dp.n_max >= 0) ? std::min(dp.n_max, params.n_max) : params.n_max;
++                if (req_n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -1344,7 +1367,7 @@ public:
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+-            if (!dp.drafting) {
++            if (!dp.drafting || dp.n_max == 0) {
+                 continue;
+             }
+ 
+@@ -1352,7 +1375,7 @@ public:
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = (dp.n_max >= 0) ? std::min(dp.n_max, params.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1386,7 +1409,15 @@ public:
+             auto & result = *dp.result;
+ 
+             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
++            std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> dft_g(
++                (dp.tgt_jp_guard && common_jp_guard_is_enabled(dp.tgt_jp_guard))
++                    ? llama_sampler_clone(dp.tgt_jp_guard) : nullptr,
++                llama_sampler_free);
++            const int32_t dft_n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
++                if (dft_g) {
++                    common_jp_guard_apply_logits(dft_g.get(), llama_get_logits_ith(ctx_dft, beg + i), dft_n_vocab);
++                }
+                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
+ 
+                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+@@ -1402,6 +1433,9 @@ public:
+                 if (cur_p->data[0].p < params.p_min) {
+                     break;
+                 }
++                if (dft_g) {
++                    llama_sampler_accept(dft_g.get(), id);
++                }
+ 
+                 common_sampler_accept(smpl, id, true);
+ 
+@@ -1733,7 +1767,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+-            if (!dp.drafting) {
++            if (!dp.drafting || dp.n_max == 0) {
+                 continue;
+             }
+ 
+@@ -1741,7 +1775,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = (dp.n_max >= 0) ? std::min(dp.n_max, params.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1789,6 +1823,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
++            std::vector<float>   biased_scores;
++            std::vector<llama_token_data> cand_data;
++
++            // Patch D: clone target jp-guard so DFlash2 selector lattice respects jp-guard biases too
++            std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> dft_guard(
++                (dp.tgt_jp_guard && common_jp_guard_is_enabled(dp.tgt_jp_guard))
++                    ? llama_sampler_clone(dp.tgt_jp_guard) : nullptr,
++                llama_sampler_free);
+ 
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+@@ -1796,9 +1838,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
+ 
++                if (dft_guard) {
++                    cand_data.resize(top_k);
++                    for (int32_t k = 0; k < top_k; ++k) {
++                        cand_data[k] = { (llama_token) row[k], scores[k], 0.0f };
++                    }
++                    llama_token_data_array arr = { cand_data.data(), (size_t) top_k, -1, false };
++                    llama_sampler_apply(dft_guard.get(), &arr);
++                    biased_scores.resize(top_k);
++                    for (int32_t k = 0; k < top_k; ++k) {
++                        biased_scores[k] = cand_data[k].logit;
++                    }
++                    scores = biased_scores.data();
++                }
++
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                const float req_p_min = (dp.p_min >= 0.0f) ? dp.p_min : params.p_min;
++                if (req_p_min > 0.0f || sample) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1806,7 +1863,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                         sum += probs[k];
+                     }
+-                    if (1.0f / sum < params.p_min) {
++                    if (1.0f / sum < req_p_min) {
+                         break;
+                     }
+                     for (int32_t k = 0; k < top_k; ++k) {
+@@ -1837,7 +1894,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                     }
+                 }
+-                result.push_back((llama_token) row[predecessor]);
++                const llama_token chosen = (llama_token) row[predecessor];
++                if (dft_guard) {
++                    llama_sampler_accept(dft_guard.get(), chosen);
++                }
++                result.push_back(chosen);
+             }
+ 
+             if (result.size() < (size_t) params.n_min) {
+@@ -2320,7 +2381,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+ 
+-            if (!dp.drafting) {
++            if (!dp.drafting || dp.n_max == 0) {
+                 continue;
+             }
+ 
+@@ -2351,6 +2412,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+ 
++        // Patch D: clone target jp-guard per drafting seq for draft-mtp
++        std::vector<std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)>> dft_guards;
++        dft_guards.reserve(n_seq);
++        const int32_t dft_n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            const auto & dp = dparams[seq_id];
++            llama_sampler * g = (dp.drafting && dp.n_max != 0 && dp.tgt_jp_guard && common_jp_guard_is_enabled(dp.tgt_jp_guard))
++                ? llama_sampler_clone(dp.tgt_jp_guard) : nullptr;
++            dft_guards.emplace_back(g, llama_sampler_free);
++        }
++
+         int i = 0;
+ 
+         while (n_drafting > 0) {
+@@ -2370,7 +2442,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 llama_set_nextn_layer_offset(ctx_dft, i);
+             }
+ 
+-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            int ret = 0;
++            {
++#ifdef GGML_USE_VULKAN
++                struct vk_draft_role_guard {
++                    bool prev;
++                    vk_draft_role_guard() : prev(ggml_backend_vk_set_active_rows_role_draft(true)) {}
++                    ~vk_draft_role_guard() { ggml_backend_vk_set_active_rows_role_draft(prev); }
++                } draft_role_guard;
++#endif
++                ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            }
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+@@ -2388,6 +2470,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 auto * smpl = smpls[seq_id].get();
+ 
++                if (dft_guards[seq_id]) {
++                    common_jp_guard_apply_logits(dft_guards[seq_id].get(), llama_get_logits_ith(ctx_dft, i_last[seq_id]), dft_n_vocab);
++                }
+                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+ 
+@@ -2403,7 +2488,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                const float req_p_min = (dparams.at(seq_id).p_min >= 0.0f) ? dparams.at(seq_id).p_min : params.p_min;
++                if (cur_p->data[0].p < req_p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -2411,6 +2497,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 }
+ 
+                 common_sampler_accept(smpl, id, true);
++                if (dft_guards[seq_id]) {
++                    llama_sampler_accept(dft_guards[seq_id].get(), id);
++                }
+ 
+                 auto & dp = dparams.at(seq_id);
+                 auto & result = *dp.result;
+@@ -2421,7 +2510,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const int32_t req_n_max = (dp.n_max >= 0) ? std::min(dp.n_max, params.n_max) : params.n_max;
++                if (req_n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f3..d4ef4b42 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -63,6 +63,7 @@ struct common_speculative_draft_params {
+     // overrides individual configurations (-1 disabled)
+     // can be used to constraint the max draft based on the remaining context size
+     int32_t n_max = -1;
++    float   p_min = -1.0f;
+ 
+     llama_pos   pos0;
+     llama_token id_last;
+@@ -79,6 +80,9 @@ struct common_speculative_draft_params {
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // Patch D: optional target jp-guard sampler cloned into draft-mtp/dflash2/draft-simple
++    const struct llama_sampler * tgt_jp_guard = nullptr;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e9b8000d..1c7e99c5 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -19,8 +19,12 @@
+ #include "llama.h"
+ #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+ #include "log.h"
++#include "jp-guard.h"
+ #include "sampling.h"
+ #include "speculative.h"
++#ifdef GGML_USE_VULKAN
++#include "ggml-vulkan.h"
++#endif
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
+ #include "base64.hpp"
+@@ -1431,6 +1435,19 @@ private:
+             params_base.moe_cache_fit_ram = (size_t) cache_ram_mib*1024*1024;
+         }
+ 
++#ifdef GGML_USE_VULKAN
++        // Patch C / T0.1: ActiveRows toggle is process-global; reject --parallel > 1 when target or draft table is set.
++        {
++            const char * ar_env  = getenv("GGML_VK_ACTIVE_ROWS_FILE");
++            const char * ard_env = getenv("GGML_VK_ACTIVE_ROWS_DRAFT_FILE");
++            if (((ar_env && ar_env[0]) || (ard_env && ard_env[0])) && params_base.n_parallel > 1) {
++                SRV_ERR("ActiveRows (GGML_VK_ACTIVE_ROWS[_DRAFT]_FILE) is incompatible with --parallel %d (> 1); use --parallel 1\n",
++                        params_base.n_parallel);
++                return false;
++            }
++        }
++#endif
++
+         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+         params_base.speculative.draft.ctx_paired = true;
+@@ -2330,6 +2347,34 @@ private:
+ 
+         // initialize samplers
+         if (task.need_sampling()) {
++            // Patch D: extract last_user_text strictly from last user message span (never 11k EN sysprompt!)
++            if (slot.prompt.last_user_pos >= 0 && slot.prompt.last_user_end > slot.prompt.last_user_pos &&
++                (size_t) slot.prompt.last_user_end <= task.tokens.size()) {
++                std::string utext;
++                const auto & toks = task.tokens.get_text_tokens();
++                for (int32_t p = slot.prompt.last_user_pos; p < slot.prompt.last_user_end && (size_t) p < toks.size(); ++p) {
++                    utext += common_token_to_piece(vocab, toks[p], false);
++                }
++                task.params.sampling.last_user_text = std::move(utext);
++            }
++            // Safe 60% cap on reasoning_budget so <think> never starves content into an empty response when n_predict < budget
++            if (task.params.n_predict > 0 && task.params.sampling.reasoning_budget_tokens > 0) {
++                const int32_t budget_cap = std::max<int32_t>(1, (int32_t)((int64_t) task.params.n_predict * 3 / 5));
++                if (task.params.sampling.reasoning_budget_tokens > budget_cap) {
++                    task.params.sampling.reasoning_budget_tokens = budget_cap;
++                }
++            }
++            // If USER_LANG_JP and a reasoning budget is active, use Japanese close-out message instead of English!
++            if (task.params.sampling.jp_guard_enabled && !task.params.sampling.jp_guard_rules_path.empty() &&
++                common_jp_guard_detect_user_jp(task.params.sampling.last_user_text) &&
++                !task.params.sampling.reasoning_budget_end.empty() &&
++                task.params.sampling.reasoning_budget_tokens >= 0) {
++                llama_tokens forced = common_tokenize(vocab,
++                    "\n\n思考の上限に達したため、ここまでの整理をもとに日本語で回答します。\n", false, true);
++                const auto & end0 = task.params.sampling.reasoning_budget_end[0];
++                forced.insert(forced.end(), end0.begin(), end0.end());
++                task.params.sampling.reasoning_budget_forced = std::move(forced);
++            }
+             try {
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+             } catch (std::exception & e) {
+@@ -2337,6 +2382,14 @@ private:
+                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
+                 return false;
+             }
++#ifdef GGML_USE_VULKAN
++            // Patch C: toggle GPU active-row mask per request (seamless full 248,320-row fallback on opt-out/foreign!)
++            {
++                const llama_sampler * jg = common_sampler_get_jp_guard(slot.smpl.get());
++                const bool want_active = jg != nullptr && common_jp_guard_is_enabled(jg) && common_jp_guard_is_user_lang_jp(jg) && !task.params.sampling.jp_guard_anchor_only;
++                ggml_backend_vk_set_active_rows_enabled(want_active);
++            }
++#endif
+ 
+             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+ 
+@@ -2366,6 +2419,9 @@ private:
+             }
+         } else {
+             slot.smpl.reset();
++#ifdef GGML_USE_VULKAN
++            ggml_backend_vk_set_active_rows_enabled(false);
++#endif
+         }
+ 
+         // the per-request limit takes priority over the global one
+@@ -4228,7 +4284,10 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                const llama_sampler * slot_jp_guard = slot.smpl ? common_sampler_get_jp_guard(slot.smpl.get()) : nullptr;
++                const int req_n_max = std::clamp(slot.task->params.speculative.draft.n_max, 0, params_base.speculative.draft.n_max);
++                const int n_draft_max = (slot_jp_guard && common_jp_guard_is_forcing_anchor(slot_jp_guard))
++                    ? 0 : std::min(slot.get_n_draft_max(), req_n_max);
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4258,15 +4317,17 @@ private:
+                         const bool spec_reject = slot.use_spec_rejection();
+ 
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+-                            /* .drafting = */ true,
+-                            /* .n_max    = */ n_draft_max,
+-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+-                            /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
+-                            /* .result   = */ &slot.spec_draft,
+-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+-                            /* .temp     = */ slot.task->params.sampling.temp,
+-                            /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .drafting     = */ true,
++                            /* .n_max        = */ n_draft_max,
++                            /* .p_min        = */ std::clamp(slot.task->params.speculative.draft.p_min, 0.0f, 1.0f),
++                            /* .pos0         = */ slot.prompt.tokens.pos_next(),
++                            /* .id_last      = */ slot.sampled,
++                            /* .prompt       = */ &slot.spec_prompt,
++                            /* .result       = */ &slot.spec_draft,
++                            /* .result_q     = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .temp         = */ slot.task->params.sampling.temp,
++                            /* .seed         = */ slot.task->params.sampling.seed,
++                            /* .tgt_jp_guard = */ slot_jp_guard,
+                         };
+ 
+                         drafting.push_back(&slot);
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index e111e983..b4764190 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -197,21 +197,21 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+     // Speculative decoding params
+     //
+ 
+-    // TODO: to keep things simple, we disable speculative parameter adjustments for now
+-#if 0
+-    // TODO: for now, be able to adjust only the draft-model based speculative parameters
+     add((new field_num("speculative.n_max", params.speculative.draft.n_max))
+         ->set_hard_limits(0, INT32_MAX)
+         ->set_desc("Maximum number of tokens to draft during speculative decoding"));
+ 
+-    add((new field_num("speculative.n_min", params.speculative.draft.n_min))
+-        ->set_hard_limits(0, INT32_MAX)
+-        ->set_desc("Minimum number of draft tokens to use for speculative decoding");
+-
+     add((new field_num("speculative.p_min", params.speculative.draft.p_min))
+         ->set_hard_limits(0.0f, 1.0f)
+         ->set_desc("Minimum speculative decoding probability for draft tokens (0 = greedy)"));
+ 
++    // TODO: to keep things simple, we disable other speculative parameter adjustments for now
++#if 0
++    // TODO: for now, be able to adjust only the draft-model based speculative parameters
++    add((new field_num("speculative.n_min", params.speculative.draft.n_min))
++        ->set_hard_limits(0, INT32_MAX)
++        ->set_desc("Minimum number of draft tokens to use for speculative decoding"));
++
+ 
+     add((new field_str("speculative.type"))
+         ->set_desc("Speculative decoding method (for debugging and research purposes)")
+@@ -399,12 +399,19 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+             }
+         }));
+ 
++    add((new field_bool("jp_guard", params.sampling.jp_guard_enabled))
++        ->set_desc("Enable or disable server-side stateful Japanese guard for this request"));
++
+     add((new field_json("logit_bias"))
+         ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+             GGML_ASSERT(ctx.vocab != nullptr);
+             ctx.params.sampling.logit_bias.clear();
+             const auto & logit_bias = data.at("logit_bias");
++            // Explicit empty "logit_bias": {} or [] opts out of server-side jp_guard & active-rows (#16/#24)
++            if ((logit_bias.is_object() || logit_bias.is_array()) && logit_bias.empty()) {
++                ctx.params.sampling.jp_guard_enabled = false;
++            }
+             const int n_vocab = llama_vocab_n_tokens(ctx.vocab);
+             auto parse_bias = [](const json & v, float & bias) -> bool {
+                 if (v.is_number())                        { bias = v.get<float>(); return true; }

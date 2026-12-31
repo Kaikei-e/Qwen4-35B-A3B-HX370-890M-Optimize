@@ -1,0 +1,695 @@
+# Officially merged upstream ggml-org/llama.cpp PRs (MIT License, Copyright (c) 2023-2026 The ggml authors)
+# cherry-picked onto pinned base b13836 (0447d8f3f12628cf0277c253d0e3291a64922957):
+#   - PR #36248 (joelagnel, merged): server: wake the yield worker only when a task is queued
+#   - PR #36316 (0cc4m, merged): vulkan: use radix select for more TOP_K shapes
+#
+# Note: Optional open (unmerged) upstream PRs #35994 (nartovm) and #36116 (Vim-01) are NOT
+# redistributed here; docker/Dockerfile fetches them directly from GitHub by pinned commit SHA.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 75ac11ee..cff02a84 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5013,14 +5013,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
+     {
+         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
++        // atomics on the same shared memory address are slow on Xe2, spread them over copies of the histogram
++        const uint32_t HISTO_COPIES = device->architecture == INTEL_XE2 ? 16 : 1;
+         // the bucket scan needs one invocation per radix bucket
+         if (BLOCK_SIZE >= 256) {
+             if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, HISTO_COPIES, device->subgroup_size}, 1, true, true, device->subgroup_size);
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, HISTO_COPIES, device->subgroup_size}, 1, true, true, device->subgroup_size);
+             } else {
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, HISTO_COPIES}, 1, true);
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, HISTO_COPIES}, 1, true);
+             }
+         }
+     }
+@@ -15771,9 +15773,12 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     uint32_t ncols = src0->ne[0];
+     uint32_t nrows = ggml_nrows(src0);
+ 
+-    // tournament path is faster where it fits; use radix-select only past its k limit
+     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
+-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
++    // the tournament is faster for rows that fit into one workgroup, and for few long rows with small k,
++    // which it spreads over many workgroups
++    const bool prefer_radix = ctx->device->pipeline_topk_radix_f32 != nullptr &&
++                              k > 1 && ncols > 1024 && ncols <= uint64_t{ 64 } * k * nrows;
++    if (prefer_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+         GGML_ASSERT(pipeline != nullptr);
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+index 4ba656ec..932cca32 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+@@ -11,8 +11,9 @@
+ 
+ layout(constant_id = 0) const int BLOCK_SIZE = 1024;
+ layout(constant_id = 1) const int QSA = 0; // 1: fuse the qwen4 QSA indexer gather + f16 mask
++layout(constant_id = 2) const int COPIES = 1; // histogram copies, power of two
+ #if USE_SUBGROUPS
+-layout(constant_id = 2) const int SUBGROUP_SIZE = 32;
++layout(constant_id = 3) const int SUBGROUP_SIZE = 32;
+ 
+ const uint NUM_SUBGROUPS = BLOCK_SIZE / SUBGROUP_SIZE;
+ #endif
+@@ -38,7 +39,7 @@ layout (push_constant) uniform parameter {
+ #define UNROLL 4
+ #define RADIX_SIZE (1 << RADIX_BITS)
+ 
+-shared uint histo[RADIX_SIZE];
++shared uint histo[RADIX_SIZE * COPIES];
+ shared uint sh_bucket;
+ shared uint sh_above;
+ shared uint sh_tied;
+@@ -93,9 +94,11 @@ void topk(const uint row) {
+ 
+     uint prefix  = 0;     // fixed high bits of the threshold key
+     uint desired = p.k;   // count still needed from the candidate range
++    uint key_mask = 0;    // bits of the key that the threshold covers
++    bool all_ties = false;
+ 
+     [[unroll]] for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+-        for (uint i = tid; i < RADIX_SIZE; i += BLOCK_SIZE) {
++        for (uint i = tid; i < RADIX_SIZE * COPIES; i += BLOCK_SIZE) {
+             histo[i] = 0;
+         }
+         barrier();
+@@ -117,7 +120,7 @@ void topk(const uint row) {
+                     const uint b = (key >> uint(shift)) & (RADIX_SIZE - 1);
+                     if (b != run_b) {
+                         if (run_n != 0) {
+-                            atomicAdd(histo[run_b], run_n);
++                            atomicAdd(histo[run_b * COPIES + (tid & (COPIES - 1))], run_n);
+                         }
+                         run_b = b;
+                         run_n = 0;
+@@ -127,7 +130,7 @@ void topk(const uint row) {
+             }
+         }
+         if (run_n != 0) {
+-            atomicAdd(histo[run_b], run_n);
++            atomicAdd(histo[run_b * COPIES + (tid & (COPIES - 1))], run_n);
+         }
+         barrier();
+ 
+@@ -135,7 +138,9 @@ void topk(const uint row) {
+ #if USE_SUBGROUPS
+         uint c = 0, incl = 0;
+         if (tid < RADIX_SIZE) {
+-            c = histo[RADIX_SIZE - 1 - tid];
++            [[unroll]] for (uint h = 0; h < COPIES; ++h) {
++                c += histo[(RADIX_SIZE - 1 - tid) * COPIES + h];
++            }
+             incl = subgroupInclusiveAdd(c);
+             if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
+                 sg_tied[gl_SubgroupID] = incl;
+@@ -156,7 +161,9 @@ void topk(const uint row) {
+ #else
+         uint c = 0;
+         if (tid < RADIX_SIZE) {
+-            c = histo[RADIX_SIZE - 1 - tid];
++            [[unroll]] for (uint h = 0; h < COPIES; ++h) {
++                c += histo[(RADIX_SIZE - 1 - tid) * COPIES + h];
++            }
+             tie_scan[tid] = c;
+         }
+         barrier();
+@@ -180,13 +187,19 @@ void topk(const uint row) {
+         barrier();
+ #endif
+ 
+-        prefix  |= sh_bucket << uint(shift);
+-        desired -= sh_above;
++        prefix   |= sh_bucket << uint(shift);
++        desired  -= sh_above;
++        key_mask  = 0xFFFFFFFFu << uint(shift);
++        all_ties  = sh_tied == desired;
+         barrier();
++
++        // the whole bucket is selected, lower digits cannot change the result
++        if (all_ties) {
++            break;
++        }
+     }
+ 
+     const uint threshold = prefix;
+-    const bool all_ties  = sh_tied == desired;
+ 
+     if (tid == 0) {
+         out_count = 0;
+@@ -195,7 +208,7 @@ void topk(const uint row) {
+ 
+     if (all_ties) {
+         for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+-            if (f2ui(load(row, i, false)) >= threshold) {
++            if ((f2ui(load(row, i, false)) & key_mask) >= threshold) {
+                 data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
+             }
+         }
+diff --git a/tests/test-backend-ops/other.cpp b/tests/test-backend-ops/other.cpp
+index d5b52d8c..709c96e1 100644
+--- a/tests/test-backend-ops/other.cpp
++++ b/tests/test-backend-ops/other.cpp
+@@ -5356,6 +5356,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases)
+             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
+         }
+     }
++    // qwen4exp indexer, one score per block of 4 cells: 8960 and 35840 cells
++    for (auto cols : {2240, 8960}) {
++        for (auto nrows : {1, 512}) {
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
++            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512, true));
++        }
++    }
+     // bitonic vs radix crossover
+     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
+         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index ed30b773..fe1d945b 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -10,12 +10,14 @@
+ #include "../tools/server/server-task.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <mutex>
+ #include <random>
+ #include <regex>
+ #include <string>
+@@ -1188,6 +1190,229 @@ static void test_server_queue_deferred_order(testing & t) {
+     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+ }
+ 
++// metrics tasks posted during yield_to_queue() run on the worker, those posted between two yields wait for a later yield
++// declined (completion) tasks run on the main loop, in order
++static void test_server_queue_yield(testing & t) {
++    server_queue queue;
++
++    std::mutex         mtx;
++    std::vector<int>   handled;            // every task id, in the order the tasks were handled
++    std::vector<int>   declined_order;     // the completion ids, as the main loop handled them
++    std::atomic<bool>  in_yield   { false };
++    std::atomic<int>   n_outside  { 0 };   // tasks the worker handled while no yield was active
++    std::atomic<int>   n_on_worker{ 0 };
++    int                n_metrics  = 0;     // metrics tasks posted so far
++    int                n_late     = 0;     // yields that ended before the worker handled every metrics task posted
++
++    queue.on_new_task([&](server_task && task, bool is_yielding) {
++        if (is_yielding) {
++            if (!in_yield) {
++                n_outside++;
++            }
++            if (task.type != SERVER_TASK_TYPE_METRICS) {
++                return false;
++            }
++            n_on_worker++;
++        }
++        std::lock_guard<std::mutex> lock(mtx);
++        handled.push_back(task.id);
++        if (task.type == SERVER_TASK_TYPE_COMPLETION) {
++            declined_order.push_back(task.id);
++        }
++        return true;
++    });
++
++    int next_id   = 0;
++    int n_updates = 0;
++    auto post = [&](server_task_type type) {
++        server_task task(type);
++        task.id = next_id++;
++        queue.post(std::move(task));
++    };
++
++    queue.on_update_slots([&]() {
++        // the declined tasks left in the queue make the loop call update_slots() a second time
++        if (n_updates++ > 0) {
++            queue.terminate();
++            return;
++        }
++        for (int r = 0; r < 200; r++) {
++            in_yield = true;
++            queue.yield_to_queue([&]() {
++                if (r % 10 == 9) {
++                    if (r % 20 == 9) {
++                        // a task the worker declines and one it handles
++                        post(SERVER_TASK_TYPE_COMPLETION);
++                        post(SERVER_TASK_TYPE_METRICS);
++                        n_metrics++;
++                    }
++                    // wait for every metrics task posted so far, without a post only the start of the yield wakes the worker
++                    const auto t0 = std::chrono::steady_clock::now();
++                    while (n_on_worker != n_metrics && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
++                        std::this_thread::yield();
++                    }
++                    n_late += n_on_worker != n_metrics;
++                }
++            });
++            in_yield = false;
++            if (r % 10 == 4) {
++                // posted between two yields: a worker still taking tasks would run it now
++                post(SERVER_TASK_TYPE_METRICS);
++                n_metrics++;
++                std::this_thread::sleep_for(std::chrono::milliseconds(1));
++            }
++        }
++    });
++
++    queue.start_loop();
++
++    std::vector<int> all(next_id);
++    for (int i = 0; i < next_id; i++) {
++        all[i] = i;
++    }
++    std::vector<int> sorted = handled;
++    std::sort(sorted.begin(), sorted.end());
++    t.assert_equal("no task handled by the worker outside a yield", 0, n_outside.load());
++    t.assert_true("every task handled exactly once", sorted == all);
++    t.assert_equal("the worker handled the metrics tasks", 30, n_on_worker.load());
++    t.assert_equal("the yields that waited for the metrics tasks saw them handled", 0, n_late);
++    t.assert_true("the declined tasks in order", std::is_sorted(declined_order.begin(), declined_order.end()) && declined_order.size() == 10);
++}
++
++// the end of a yield waits for the task the worker is running, the other queued tasks wait for the next yield or the main loop
++// note: task 1 holds the worker for hold_ms, a correct queue fails an attempt only if the main thread stalls that long,
++// so a failed attempt is retried with a longer hold; a queue that runs the whole backlog at the end of a yield fails every attempt
++static void test_server_queue_yield_end(testing & t) {
++    struct result {
++        int n_done_first = -1;
++        int n_done_end   = -1;
++        int n_done       = -1;
++    };
++
++    auto run = [](int hold_ms) {
++        server_queue queue;
++
++        std::atomic<int> n_started { 0 };
++        std::atomic<int> n_done    { 0 };
++
++        queue.on_new_task([&](server_task && task, bool is_yielding) {
++            if (is_yielding) {
++                n_started++;
++                if (task.id == 1) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
++                }
++            }
++            n_done++;
++            return true;
++        });
++
++        auto post_metrics = [&](int id) {
++            server_task task(SERVER_TASK_TYPE_METRICS);
++            task.id = id;
++            queue.post(std::move(task));
++        };
++        auto wait_until = [](const std::atomic<int> & n, int target) {
++            const auto t0 = std::chrono::steady_clock::now();
++            while (n < target && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
++                std::this_thread::yield();
++            }
++        };
++
++        result res;
++        int n_updates = 0;
++        queue.on_update_slots([&]() {
++            if (n_updates++ > 0) {
++                queue.terminate();
++                return;
++            }
++            // once a yield has waited for a task, the worker sleeps until the next one, so below only post() can wake it
++            queue.yield_to_queue([&]() {
++                post_metrics(0);
++                wait_until(n_done, 1);
++            });
++            res.n_done_first = n_done;
++            queue.yield_to_queue([&]() {
++                for (int id = 1; id < 4; id++) {
++                    post_metrics(id);
++                }
++                wait_until(n_started, 2);
++            });
++            res.n_done_end = n_done;
++            if (res.n_done_end == 4) {
++                queue.terminate(); // no task left for the loop, it would wait for a new one
++            }
++        });
++
++        queue.start_loop();
++        res.n_done = n_done;
++        return res;
++    };
++
++    const std::vector<int> holds_ms = { 100, 500, 1000 };
++    for (const int hold_ms : holds_ms) {
++        const result res = run(hold_ms);
++        t.assert_equal("the worker ran the task posted during the first yield", 1, res.n_done_first);
++        t.assert_equal("every task ran", 4, res.n_done);
++        if (res.n_done_end < 4 || hold_ms == holds_ms.back()) {
++            t.assert_true("the end of the yield waited only for the running task", res.n_done_end >= 2 && res.n_done_end < 4);
++            break;
++        }
++    }
++}
++
++// an exception thrown by a task on the worker is rethrown by yield_to_queue(), and the declined tasks still run in order
++// terminate() inside a yield ends the loop
++static void test_server_queue_yield_exception(testing & t) {
++    server_queue queue;
++
++    std::vector<int> main_order;
++    std::atomic<int> n_thrown { 0 };
++
++    queue.on_new_task([&](server_task && task, bool is_yielding) {
++        if (is_yielding) {
++            if (task.type != SERVER_TASK_TYPE_METRICS) {
++                return false;
++            }
++            n_thrown++;
++            throw std::runtime_error("task failed");
++        }
++        main_order.push_back(task.id);
++        return true;
++    });
++
++    int  n_updates = 0;
++    bool caught    = false;
++    queue.on_update_slots([&]() {
++        if (n_updates++ > 0) {
++            queue.yield_to_queue([&]() {
++                queue.terminate();
++            });
++            return;
++        }
++        try {
++            queue.yield_to_queue([&]() {
++                for (int id = 0; id < 3; id++) {
++                    server_task task(id < 2 ? SERVER_TASK_TYPE_COMPLETION : SERVER_TASK_TYPE_METRICS);
++                    task.id = id;
++                    queue.post(std::move(task));
++                }
++                const auto t0 = std::chrono::steady_clock::now();
++                while (n_thrown == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
++                    std::this_thread::yield();
++                }
++            });
++        } catch (const std::runtime_error &) {
++            caught = true;
++        }
++    });
++
++    queue.start_loop();
++
++    t.assert_true("the worker exception is rethrown by yield_to_queue()", caught);
++    t.assert_true("the declined tasks run in order", main_order == std::vector<int>({ 0, 1 }));
++    t.assert_equal("terminate() inside a yield ends the loop", 2, n_updates);
++}
++
+ //
+ // server_decision_escape_special_tokens
+ //
+@@ -2003,6 +2228,9 @@ int main(int argc, char ** argv) {
+     t.test("server_pipe",                     test_server_pipe);
+     t.test("server_response_terminate",       test_server_response_terminate);
+     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
++    t.test("server_queue_yield",              test_server_queue_yield);
++    t.test("server_queue_yield_end",          test_server_queue_yield_end);
++    t.test("server_queue_yield_exception",    test_server_queue_yield_exception);
+     t.test("decision_escape",                 test_decision_escape);
+     t.test("rerank_template",                 test_rerank_template);
+     t.test("decision_class_scores",           test_decision_class_scores);
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8ba..d03c8bdd 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -45,6 +45,7 @@ int server_queue::post(server_task && task, bool front) {
+         time_last_task = ggml_time_ms();
+     }
+     condition_tasks.notify_one();
++    worker.notify();
+     return task_id;
+ }
+ 
+@@ -71,6 +72,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
+         time_last_task = ggml_time_ms();
+     }
+     condition_tasks.notify_one();
++    worker.notify();
+     return 0;
+ }
+ 
+@@ -106,6 +108,7 @@ void server_queue::pop_deferred_tasks(int id_slot) {
+ 
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
++    worker.notify();
+ }
+ 
+ void server_queue::wait_until_no_sleep() {
+@@ -134,9 +137,10 @@ void server_queue::terminate() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     running = false;
+     condition_tasks.notify_all();
++    worker.cv.notify_all();
+ }
+ 
+-bool server_queue::process_new_tasks(bool is_yielding) {
++bool server_queue::process_new_tasks() {
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+         if (!running) {
+@@ -151,59 +155,52 @@ bool server_queue::process_new_tasks(bool is_yielding) {
+         lock.unlock();
+ 
+         QUE_DBG("processing task, id = %d\n", task.id);
+-        if (!callback_new_task(std::move(task), is_yielding)) {
+-            // set it aside, do not put it back in the queue, else we offer it again in a loop
+-            GGML_ASSERT(is_yielding && "a task can only be declined while yielding");
+-            QUE_DBG("task declined, id = %d\n", task.id);
+-            lock.lock();
+-            queue_tasks_unhandled.push_back(std::move(task));
+-        }
++        const bool handled = callback_new_task(std::move(task), false);
++        GGML_ASSERT(handled && "a task can only be declined while yielding");
+     }
+ }
+ 
+ void server_queue::worker_loop() {
++    // the worker stays in this loop across yields, so the end of a yield does not wait for it to wake up
++    std::unique_lock<std::mutex> lock(mutex_tasks);
+     while (true) {
+-        {
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            // wait on busy instead of yielding - busy stays set even when the yield already ended
+-            worker.cv.wait(lock, [&]{
+-                return worker.stop || worker.busy;
+-            });
+-            if (worker.stop) {
+-                return;
+-            }
++        worker.cv.wait(lock, [&]{
++            return worker.stop || !running || (worker.yielding && !queue_tasks.empty());
++        });
++        if (worker.stop || !running) {
++            return;
+         }
+ 
+-        // process tasks while the yield is active
+-        while (true) {
+-            bool terminated = false;
+-            try {
+-                // note: do not hold any lock here, the callback may post new tasks
+-                terminated = process_new_tasks(true);
+-            } catch (...) {
+-                std::unique_lock<std::mutex> lock(mutex_tasks);
+-                worker.exception = std::current_exception();
+-                break;
+-            }
++        server_task task = std::move(queue_tasks.front());
++        queue_tasks.pop_front();
++        worker.processing = true;
++        lock.unlock();
+ 
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            if (terminated || worker.stop || !worker.yielding) {
+-                break;
+-            }
+-            if (!queue_tasks.empty()) {
+-                continue; // a new task arrived in the meantime
+-            }
+-            condition_tasks.wait(lock, [&]{
+-                return worker.stop || !running || !worker.yielding || !queue_tasks.empty();
+-            });
++        // note: do not hold any lock here, the callback may post new tasks
++        QUE_DBG("processing task, id = %d\n", task.id);
++        bool handled = true;
++        std::exception_ptr exception;
++        try {
++            handled = callback_new_task(std::move(task), true);
++        } catch (...) {
++            exception = std::current_exception();
+         }
+ 
+-        // signal to yield_to_queue() that no more tasks will be processed
+-        {
+-            std::unique_lock<std::mutex> lock(mutex_tasks);
+-            worker.busy = false;
++        lock.lock();
++        if (!handled) {
++            // set it aside, do not put it back in the queue, else we offer it again in a loop
++            QUE_DBG("task declined, id = %d\n", task.id);
++            queue_tasks_unhandled.push_back(std::move(task));
++        }
++        if (exception && !worker.exception) {
++            worker.exception = exception;
++        } else if (exception) {
++            QUE_WRN("%s", "a task failed on the worker, only the first exception of a yield is rethrown\n");
++        }
++        worker.processing = false;
++        if (!worker.yielding) {
++            condition_tasks.notify_all(); // the end of the yield waits for this task
+         }
+-        condition_tasks.notify_all();
+     }
+ }
+ 
+@@ -216,7 +213,6 @@ void server_queue::worker_stop() {
+         worker.stop = true;
+     }
+     worker.cv.notify_one();
+-    condition_tasks.notify_all();
+     worker.thread.join();
+ }
+ 
+@@ -227,11 +223,12 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ 
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+-        GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
+-        worker.busy     = true;
++        GGML_ASSERT(!worker.yielding && "yield_to_queue() cannot be nested");
+         worker.yielding = true;
++        if (!queue_tasks.empty()) {
++            worker.cv.notify_one();
++        }
+     }
+-    worker.cv.notify_one();
+ 
+     // run the work on the current thread, so that all ggml compute stays on the same thread
+     std::exception_ptr exception;
+@@ -244,11 +241,10 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+ 
+-        // the yield is over, wait for the worker to finish its current task
++        // the yield is over, wait only if the worker is still running a task
+         worker.yielding = false;
+-        condition_tasks.notify_all();
+         condition_tasks.wait(lock, [&]{
+-            return !worker.busy;
++            return !worker.processing;
+         });
+ 
+         // put the declined tasks back, keeping their order
+@@ -277,13 +273,16 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ }
+ 
+ void server_queue::start_loop(int64_t idle_sleep_ms) {
+-    time_last_task = ggml_time_ms();
+-
+     // spawn the worker thread used by yield_to_queue()
+     GGML_ASSERT(!worker.thread.joinable() && "start_loop() is already running");
+-    worker.stop     = false;
+-    worker.busy     = false;
+-    worker.yielding = false;
++    {
++        // tasks may be posted before the loop starts, post() reads worker.yielding and writes time_last_task
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        time_last_task    = ggml_time_ms();
++        worker.stop       = false;
++        worker.yielding   = false;
++        worker.processing = false;
++    }
+     worker.thread = std::thread([this]() { worker_loop(); });
+ 
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+@@ -298,7 +297,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+ 
+     while (true) {
+         QUE_DBG("%s", "processing new tasks\n");
+-        if (process_new_tasks(false)) {
++        if (process_new_tasks()) {
+             break; // terminate
+         }
+ 
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628b..119f52e9 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -34,11 +34,18 @@ private:
+     // used by yield_to_queue, all fields are guarded by mutex_tasks
+     struct worker_t {
+         std::thread             thread;
+-        std::condition_variable cv;        // the worker sleeps on this until a yield starts
+-        std::exception_ptr      exception; // exception thrown while processing tasks, if any
+-        bool stop     = false;
+-        bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
+-        bool yielding = false; // work() is still running on the start_loop() thread
++        std::condition_variable cv;        // the worker sleeps on this until a yield is active and a task is queued
++        std::exception_ptr      exception; // first exception thrown while processing tasks, if any
++        bool stop       = false;
++        bool yielding   = false; // work() is still running on the start_loop() thread
++        bool processing = false; // the worker is running a task callback, the end of a yield waits for it
++
++        // wake the worker for a queued task if a yield is active, the caller holds mutex_tasks
++        void notify() {
++            if (yielding) {
++                cv.notify_one();
++            }
++        }
+     };
+     worker_t worker;
+ 
+@@ -100,13 +107,14 @@ public:
+      */
+     void start_loop(int64_t idle_sleep_ms = -1);
+ 
+-    // while waiting for work() to finish, run process_new_tasks on the worker thread
++    // while waiting for work() to finish, process the queued tasks on the worker thread
+     // returns once work() is done (may throw exceptions)
+     // must be called from start_loop() thread (ideally inside callback_update_slots)
+     // use case: return metrics while encode/decode is running
+     // ref: https://github.com/ggml-org/llama.cpp/pull/27041
+     //
+     // tasks declined by callback_new_task are put back in the queue once this returns
++    // tasks the worker has not started when work() is done stay queued for the next yield or start_loop()
+     void yield_to_queue(std::function<void()> && work);
+ 
+     // for metrics
+@@ -145,10 +153,9 @@ public:
+ private:
+     void cleanup_pending_task(int id_target);
+ 
+-    // process all pending tasks in the queue
++    // process all pending tasks in the queue on the start_loop() thread
+     // returns true if the queue is terminated, false if there is no more task to process
+-    // while yielding, declined tasks are moved to queue_tasks_unhandled
+-    bool process_new_tasks(bool is_yielding);
++    bool process_new_tasks();
+ 
+     // for worker_t
+     void worker_loop();

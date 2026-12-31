@@ -1,0 +1,76 @@
+# Qwen4-35B-A3B Vulkan RADV + Zen 5 deployment example (Ryzen AI 9 HX 370 / Radeon 890M gfx1150)
+#
+# SECURITY WARNING:
+#   - llama-server has NO built-in authentication or TLS. Keep ports bound to 127.0.0.1
+#     unless placed behind an authenticated TLS reverse proxy.
+#   - Never enable --privileged; only /dev/dri is required for Vulkan GPU access.
+#
+# OPT-IN FEATURES (OFF by default):
+#   - JP_GUARD=1 + GGML_VK_ACTIVE_ROWS_FILE: Japanese single-user (-np 1) cross-lingual
+#     token-leakage mitigation. Target ActiveRows toggles per-request via jp-guard (user_lang_jp)
+#     and therefore requires JP_GUARD=1.
+#   - GGML_VK_ACTIVE_ROWS_DRAFT_FILE (DraftShort): works independently even when JP_GUARD=0
+#     and is mathematically target-lossless via speculative rejection sampling.
+
+name: qwen4-hx370
+
+services:
+  qwen4:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ubuntu:26.04}
+        CPU_ARCH: ${CPU_ARCH:-native}
+        APPLY_UPSTREAM_OPEN_PRS: ${APPLY_UPSTREAM_OPEN_PRS:-1}
+    container_name: qwen4-hx370
+    restart: unless-stopped
+    # Allow llama-server to flush --cache-disk cleanly on container restart/stop.
+    stop_grace_period: 30s
+    devices:
+      - /dev/dri:/dev/dri
+    ulimits:
+      stack:
+        soft: 25165824
+        hard: 25165824
+    environment:
+      MODEL_PATH: ${MODEL_PATH:-/models/Qwen4-35B-A3B-ja-clean-Q4_K_M.gguf}
+      AMD_VULKAN_ICD: ${AMD_VULKAN_ICD:-RADV}
+      # RDNA 3.5 + DDR5 UMA specific: disables MMVQ in favor of faster non-MMVQ decode paths.
+      GGML_VK_DISABLE_MMVQ: ${GGML_VK_DISABLE_MMVQ:-1}
+      GGML_VK_MAX_NODES_PER_SUBMIT: ${GGML_VK_MAX_NODES_PER_SUBMIT:-30}
+      MESA_SHADER_CACHE_DIR: /shader-cache
+      CPU_RANGE: ${CPU_RANGE:-0-3}
+      CPU_RANGE_BATCH: ${CPU_RANGE_BATCH:-0-11}
+      THREADS: ${THREADS:-4}
+      THREADS_BATCH: ${THREADS_BATCH:-12}
+      ACT_TYPE: ${ACT_TYPE:-bf16}
+      UBATCH: ${UBATCH:-4096}
+      BATCH: ${BATCH:-4096}
+      SPEC_NMAX: ${SPEC_NMAX:-2}
+      SPEC_PMIN: ${SPEC_PMIN:-0.50}
+      CACHE_DISK_DIR: ${CACHE_DISK_DIR:-/cache-disk}
+      CACHE_DISK_MAX_MB: ${CACHE_DISK_MAX_MB:-16384}
+      # Opt-in ONLY (OFF by default):
+      JP_GUARD: ${JP_GUARD:-0}
+      JP_GUARD_RULES: ${JP_GUARD_RULES:-/config/jp_guard_v1.bin}
+      GGML_VK_ACTIVE_ROWS_FILE: ${GGML_VK_ACTIVE_ROWS_FILE:-}
+      GGML_VK_ACTIVE_ROWS_DRAFT_FILE: ${GGML_VK_ACTIVE_ROWS_DRAFT_FILE:-}
+    volumes:
+      - ${MODELS_DIR:-./models}:/models:ro
+      - ${SHADER_CACHE_DIR:-./shader-cache}:/shader-cache
+      - ${CACHE_DISK_DIR_HOST:-./cache-disk}:/cache-disk
+      - ./start.sh:/config/start.sh:ro
+      # Uncomment ONLY after generating local tables with tools/gen_jp_guard_rules.py
+      # and tools/gen_draft_vocab.py:
+      # - ./jp_guard_v1.bin:/config/jp_guard_v1.bin:ro
+      # - ./active_rows_v1.bin:/config/active_rows_v1.bin:ro
+      # - ./draft_rows_65536.bin:/config/draft_rows_65536.bin:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    entrypoint: ["/bin/sh", "/config/start.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40

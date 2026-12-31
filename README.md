@@ -1,0 +1,168 @@
+# Qwen4-35B-A3B on Ryzen AI 9 HX 370 / Radeon 890M
+
+`llama.cpp` patches, a Docker build, and benchmark tools for running **Qwen4-35B-A3B** on an AMD laptop or mini-PC with an integrated GPU (Vulkan / RADV) and 64 GiB of shared DDR5 memory.
+
+- **Faster prompt processing:** a 10K-token prompt runs at 608.5 tok/s, up from 463.6 tok/s on the previous tuned build (`v29-turbo`).
+- **Quality checked:** perplexity stays within the set limits for Japanese, English, and code.
+- **The cost:** code and tool-call decoding is 9–19% slower than `v29-turbo`, because the adopted model keeps more weights at `Q8_0`.
+
+> [!NOTE]
+> The model is **A3B**. The `A4B` in the repository name is a typo.
+> This repository contains patches, scripts, and configuration only: no model weights, generated tables, binaries, or corpora.
+
+<details>
+<summary><b>日本語サマリー</b></summary>
+
+- **内容**：Ryzen AI 9 HX 370 / Radeon 890M / 64 GiB DDR5-5600 で `Qwen4-35B-A3B` を動かすための、`llama.cpp`（`b13836`）用パッチ、Docker ビルド、ベンチマーク一式です。
+- **速くなった点**：10K トークンのプロンプト処理が `463.6 → 608.5 tok/s`（`+31.3%`）、初回ターン全体が `28.38 → 23.46 秒`（`-17.35%`）になりました。比較対象は素の `llama.cpp` ではなく、本プロジェクトの旧構成 `v29-turbo` です。
+- **遅くなった点**：`v29-turbo` 比で、コード生成のデコードは `-9.4%`〜`-11.5%`、ツール呼び出しは `-19.2%` です。採用モデルが密層と `output.weight` を `Q8_0` で保持するためです（ツール呼び出しは生成トークン数も異なります）。
+- **品質**：81,920 トークンの perplexity 評価で、日本語・英語・コードのいずれも基準内でした（公式モデル比 `-6.31%` / `+0.65%` / `+0.51%`、低いほど良い）。
+- **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。上の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
+- **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) に記載しています。
+
+</details>
+
+## Results
+
+### Speed
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+    <img src="docs/images/speed-light.svg" width="520" alt="Change in median throughput from v29-turbo to v30. Prefill: 10K cold +31.3%, 10K cached +23.0%. Decode: Japanese thinking off +4.3%, Japanese thinking on -5.4%, code greedy -9.4%, code thinking off -11.5%, tool call -19.2%.">
+  </picture>
+</p>
+
+Total time for a cold 10K-token turn (prefill plus 200 generated tokens) fell from 28.38 s to 23.46 s. With `--cache-disk`, restoring that context after a container restart takes 5.16 s instead of 25.56 s.
+
+> [!IMPORTANT]
+> - **The baseline is not stock `llama.cpp`.** `v29-turbo` is this project's earlier build, with a more heavily quantized model.
+> - **The default Quickstart is not the measured setup.** `v30` was measured with `jp-guard`, `ActiveRows`, and `DraftShort` enabled. All three are off until you [generate their tables](#3-optional-generate-the-feature-tables).
+
+### Quality
+
+Perplexity change against the official `UD-Q4_K_M` model, over 81,920 tokens per domain. Lower is better. To pass, the upper end of the 95% confidence interval must stay within the limit.
+
+| Domain | Change [95% CI] | Limit | Result |
+|---|---:|---:|:---:|
+| Japanese | −6.31% [−6.85%, −5.77%] | +2.0% | Pass |
+| English | +0.65% [+0.19%, +1.12%] | +1.5% | Pass |
+| Code | +0.51% [+0.12%, +0.90%] | +1.5% | Pass |
+
+The Japanese gain comes from the [`ja-clean`](https://huggingface.co/satost112/Qwen4-35B-A3B-ja-clean-GGUF) model by SkillBridge Inc. `v29-turbo` missed the English limit, which is why it was replaced.
+
+Full tables, measurement conditions, and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## How it works
+
+The CPU and GPU share the same memory, so work can be split by what each does best. The CPU looks up the large per-layer embedding table; the GPU runs the model layers. The four-digit numbers are the patches that change each step.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/pipeline-dark.svg">
+    <img src="docs/images/pipeline-light.svg" width="520" alt="One generation step. The CPU looks up per-layer embeddings (patch 0003), the GPU runs 40 model layers (0001, 0002) and the LM head (0002), and the CPU samples the token (0004, optional). The loop repeats with speculative drafts (0005). Both share 64 GiB of DDR5.">
+  </picture>
+</p>
+
+| Patch | Origin | What it does |
+|---|---|---|
+| [`0001`](patches/0001-upstream-merged-prs.patch) | Upstream | Backports two merged `llama.cpp` PRs: a server wakeup fix and a faster Vulkan top-k |
+| [`0002`](patches/0002-vulkan-gdn-ssm-moe-activerows.patch) | Original | Speeds up the Vulkan shaders for DeltaNet, convolution, and MoE; lets the LM head skip vocabulary rows |
+| [`0003`](patches/0003-cpu-iq4nl-simd-and-quant.patch) | Original | Speeds up embedding lookup with AVX-512 / AVX2 |
+| [`0004`](patches/0004-optin-jp-guard-sampler.patch) | Original | Adds `jp-guard`, an optional sampler that keeps other languages out of Japanese text |
+| [`0005`](patches/0005-server-speculative-and-draftshort.patch) | Original | Adds `DraftShort` and per-request control of speculative decoding |
+
+The largest runtime setting is upstream's `--act-type bf16`: **+23.6%** prefill throughput with no meaningful change in perplexity. See [docs/patches.md](docs/patches.md) for implementation details, tuning flags, credits, and the experiments that did not work.
+
+### Speculative decoding with `DraftShort`
+
+The model's built-in MTP head guesses the next tokens, and the full model checks them in one pass. `DraftShort` makes the guess cheaper by scoring only 65,536 of the 248,320 vocabulary rows.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/draftshort-dark.svg">
+    <img src="docs/images/draftshort-light.svg" width="520" alt="The MTP head drafts up to 2 tokens by scoring 65,536 rows. The full model verifies them against all 248,320 rows. Accepted guesses are kept; rejected ones are replaced by the full model's token.">
+  </picture>
+</p>
+
+A poor guess costs speed, not quality: the full model decides every token, so `DraftShort` does not change the output distribution. Target `ActiveRows` is different. It also shrinks the *verify* step's vocabulary, which is why it is tied to `jp-guard` and used only for Japanese requests.
+
+## Quickstart
+
+You need Linux with Docker Compose and access to `/dev/dri`. The defaults are tuned for the HX 370 and 890M; on other hardware, see the [portability notes](docs/patches.md#hardware--software-baseline) first.
+
+### 1. Download a model
+
+```bash
+mkdir -p docker/models docker/shader-cache docker/cache-disk
+```
+
+Place `Qwen4-35B-A3B-ja-clean-Q4_K_M.gguf` in `docker/models/`. Both sources are Apache-2.0:
+
+- [`satost112/Qwen4-35B-A3B-ja-clean-GGUF`](https://huggingface.co/satost112/Qwen4-35B-A3B-ja-clean-GGUF): recommended, and the default
+- [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the official base model; set `MODEL_PATH=/models/<file>.gguf` to use it
+
+### 2. Build and run
+
+```bash
+cd docker
+CPU_ARCH=native docker compose up -d --build
+curl -sf http://127.0.0.1:8080/health
+```
+
+The build fetches `llama.cpp` at a pinned commit and applies the patches. It also downloads two open upstream PRs, checked by SHA-256; set `APPLY_UPSTREAM_OPEN_PRS=0` to leave them out.
+
+### 3. Optional: generate the feature tables
+
+No prebuilt `.bin` tables are shipped. With the server from step 2 running, generate them from the repository root. For the corpora in (A), see [step 1 of the benchmark guide](docs/benchmarks.md#reproducing-benchmarks-with-public-corpora).
+
+```bash
+# (A) Target-lossless DraftShort 65k table (works without jp-guard)
+python3 tools/gen_draft_vocab.py \
+  --url http://127.0.0.1:8080 \
+  --tune-jp ./corpora/tune_jp.txt \
+  --tune-en ./corpora/tune_en.txt \
+  --tune-code ./corpora/tune_code.txt \
+  --sizes 65536 --out-dir ./docker
+
+# (B) Opt-in jp-guard rules + ActiveRows table (single-user -np 1 Japanese mitigation only)
+python3 tools/gen_jp_guard_rules.py \
+  --model ./docker/models/Qwen4-35B-A3B-ja-clean-Q4_K_M.gguf \
+  --out ./docker/jp_guard_v1.bin \
+  --active-rows-out ./docker/active_rows_v1.bin
+```
+
+Uncomment the matching volume mounts in `docker/compose.yaml`, then restart with the features you want:
+
+```bash
+cd docker
+# DraftShort only
+GGML_VK_ACTIVE_ROWS_DRAFT_FILE=/config/draft_rows_65536.bin docker compose up -d
+
+# DraftShort + jp-guard + ActiveRows
+GGML_VK_ACTIVE_ROWS_DRAFT_FILE=/config/draft_rows_65536.bin \
+JP_GUARD=1 GGML_VK_ACTIVE_ROWS_FILE=/config/active_rows_v1.bin docker compose up -d
+```
+
+## Optional features
+
+All three are off by default. The two row tables require a single slot (`-np 1`, the default).
+
+| Feature | Use it for | Changes output? | Requires |
+|---|---|:---:|---|
+| `DraftShort` | Faster decoding in any language | No | Draft table |
+| `jp-guard` | Keeping stray Chinese, English, and other scripts out of Japanese text | Yes | Rules file |
+| `ActiveRows` | Faster decoding of Japanese requests | Yes | Row table and `JP_GUARD=1` |
+
+`jp-guard` is meant for single-user Japanese use. It is not a content filter or a safety mechanism, and it can suppress rare loanwords or foreign names. Send `"jp_guard": false` to turn it off for one request. See [docs/jp-guard.md](docs/jp-guard.md) for its exact scope.
+
+## Security warnings
+
+1. **No Authentication or TLS:** `llama-server` binds `0.0.0.0:8080` inside the container with **no built-in auth or TLS**. Keep the host mapping restricted to `127.0.0.1:8080:8080` unless placed behind an authenticated TLS reverse proxy.
+2. **Least-Privilege GPU Access:** Pass only `--device /dev/dri` (never `--privileged`).
+3. **Shell Execution (`benchmarks/abba_bench.py`):** `--cmd-a` and `--cmd-b` invoke `subprocess.check_call(..., shell=True)` — pass only trusted local commands.
+
+## License & attribution
+
+- Repository code, patches, scripts, and documentation: **[MIT License](LICENSE)** (`Copyright (c) 2026 Kaikei-e`).
+- Upstream engines, cherry-picked PRs, models, and external dataset notices: **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.

@@ -1,0 +1,1057 @@
+# Original opt-in jp-guard C++ stateful sampler & need_n_rs_seq fix (MIT License, Copyright (c) 2026 Kaikei-e):
+#   - In-place sparse logit bias + k_first top-k + UTF-8/NFC continuation automaton
+#   - OSS multilingual hardening: suppress_cjk_foreign gated on user_lang_jp,
+#     plus extended JP/EN foreign-language opt-out detection (Russian/Arabic/Thai/Hindi/Hebrew/Vietnamese/Greek)
+#   - Original need_n_rs_seq() ngram-drafter accounting fix inspired by upstream Issue #35291 (MontyMcK)
+
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 592758d2..8f1b8a09 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -87,6 +87,8 @@ add_library(${TARGET}
+     http.h
+     imatrix-loader.cpp
+     imatrix-loader.h
++    jp-guard.cpp
++    jp-guard.h
+     json-schema-to-grammar.cpp
+     json-schema.cpp
+     json-schema.h
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 2492d23b..42e50936 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3989,6 +3989,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.sampling.reasoning_budget_message = value;
+         }
+     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
++    add_opt(common_arg(
++        {"--jp-guard-rules"}, "FNAME",
++        "path to JPG1 binary rule table for stateful context-aware Japanese guard (Patch D)",
++        [](common_params & params, const std::string & value) {
++            params.sampling.jp_guard_rules_path = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_JP_GUARD_RULES"));
++    add_opt(common_arg(
++        {"--jp-guard-anchor"}, "TEXT",
++        "Japanese anchor text forced at start of <think> on JP user turns",
++        [](common_params & params, const std::string & value) {
++            params.sampling.jp_guard_anchor = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_JP_GUARD_ANCHOR"));
++    add_opt(common_arg(
++        {"--jp-guard-no-anchor"},
++        "disable forced Japanese <think> anchor in jp-guard (for B-only ablation)",
++        [](common_params & params) {
++            params.sampling.jp_guard_think_anchor = false;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--jp-guard-anchor-only"},
++        "enable only the forced JP <think> anchor in jp-guard (skip token/bigram rules, for A-only ablation)",
++        [](common_params & params) {
++            params.sampling.jp_guard_anchor_only = true;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--jp-guard-think-en-scale"}, "SCALE",
++        "scale factor for EN-prose soft bias inside <think> (default: 0.5)",
++        [](common_params & params, const std::string & value) {
++            params.sampling.jp_guard_think_en_scale = std::stof(value);
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_JP_GUARD_THINK_EN_SCALE"));
+     add_opt(common_arg(
+         {"--reasoning-preserve"},
+         {"--no-reasoning-preserve"},
+diff --git a/common/common.h b/common/common.h
+index 8eded7ed..c861675e 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -308,6 +308,15 @@ struct common_params_sampling {
+ 
+     bool backend_sampling = false;
+ 
++    // Patch D: stateful context-aware Japanese guard (replaces 70,652 -l CLI args)
++    std::string jp_guard_rules_path;
++    std::string jp_guard_anchor         = "日本語で簡潔に考える。\n";
++    bool        jp_guard_enabled        = true;   // false on explicit per-request opt-out ("logit_bias":{} or "jp_guard":false)
++    bool        jp_guard_think_anchor   = true;   // force brief JP anchor inside <think> when USER_LANG_JP
++    bool        jp_guard_anchor_only    = false;  // A-only ablation flag (anchor ON, token rules OFF)
++    float       jp_guard_think_en_scale = 0.0f;   // EN-prose bias multiplier inside <think> (0.0 prevents <think> loops!)
++    std::string last_user_text;                   // extracted strictly from last user turn
++
+     // print the parameters into a string
+     std::string print() const;
+ };
+@@ -425,16 +434,23 @@ struct common_params_speculative {
+     }
+ 
+     uint32_t need_n_rs_seq() const {
+-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+-        });
+-
+-        return needs_rs_seq ? draft.n_max : 0u;
++        uint32_t n = 0;
++        for (auto t : types) {
++            if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
++                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
++                t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
++                n = std::max<uint32_t>(n, std::max(0, draft.n_max));
++            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) {
++                n = std::max<uint32_t>(n, std::max(0, ngram_mod.n_max));
++            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
++                n = std::max<uint32_t>(n, ngram_simple.size_m);
++            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K) {
++                n = std::max<uint32_t>(n, ngram_map_k.size_m);
++            } else if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V) {
++                n = std::max<uint32_t>(n, ngram_map_k4v.size_m);
++            }
++        }
++        return n;
+     }
+ };
+ 
+diff --git a/common/jp-guard.cpp b/common/jp-guard.cpp
+new file mode 100644
+index 00000000..ea8135fe
+--- /dev/null
++++ b/common/jp-guard.cpp
+@@ -0,0 +1,529 @@
++#include "jp-guard.h"
++#include "common.h"
++#include "log.h"
++#include "unicode.h"
++
++#include <algorithm>
++#include <cstring>
++#include <fstream>
++
++namespace {
++
++struct jpg1_header {
++    char     magic[4]; // "JPG1"
++    uint32_t version;  // 1
++    uint32_t n_vocab;
++    uint32_t n_token_rules;
++    uint32_t n_cp_bans;
++    uint32_t n_bigrams;
++    uint32_t n_anchor_toks;
++};
++
++static_assert(sizeof(jpg1_header)         == 28, "jpg1_header size");
++static_assert(sizeof(jp_guard_token_rule) == 12, "jp_guard_token_rule size");
++static_assert(sizeof(jp_guard_cp_ban)     ==  8, "jp_guard_cp_ban size");
++static_assert(sizeof(jp_guard_bigram)     == 12, "jp_guard_bigram size");
++
++static bool has_kana(std::string_view s) {
++    size_t off = 0;
++    while (off < s.size()) {
++        const auto r = common_parse_utf8_codepoint(s, off);
++        if (r.status != utf8_parse_result::SUCCESS) { ++off; continue; }
++        const uint32_t cp = r.codepoint;
++        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF) || (cp >= 0xFF65 && cp <= 0xFF9F)) {
++            return true;
++        }
++        off += r.bytes_consumed;
++    }
++    return false;
++}
++
++static void push_tail(char * buf, uint8_t & len, size_t cap, char c) {
++    if (len < cap) {
++        buf[len++] = c;
++    } else {
++        std::memmove(buf, buf + 1, cap - 1);
++        buf[cap - 1] = c;
++    }
++}
++
++static bool tail_eq(const char * buf, uint8_t len, std::string_view pat) {
++    return len >= pat.size() && std::memcmp(buf + len - pat.size(), pat.data(), pat.size()) == 0;
++}
++
++static void push_cp(jp_guard_state & st, uint32_t cp) {
++    st.recent_cps[0] = st.recent_cps[1];
++    st.recent_cps[1] = st.recent_cps[2];
++    st.recent_cps[2] = st.recent_cps[3];
++    st.recent_cps[3] = cp;
++}
++
++static bool cp_is_url_break(uint32_t cp) {
++    return cp <= 0x20 || cp == '>' || cp == '"' || cp == '\'' || cp == ')' || cp == ']' || cp == '}' || cp >= 0x3000;
++}
++
++static void feed_bytes(jp_guard_state & st, std::string_view piece, bool is_prefill) {
++    for (unsigned char uc : piece) {
++        const char c = static_cast<char>(uc);
++        push_tail(st.tag_tail, st.tag_len, sizeof(st.tag_tail), c);
++        push_tail(st.url_tail, st.url_len, sizeof(st.url_tail), c);
++
++        if (tail_eq(st.tag_tail, st.tag_len, "<think>")) {
++            st.in_think = 1;
++            if (is_prefill) { st.anchor_done = 0; st.anchor_pos = 0; }
++            else            { st.anchor_done = 1; }
++        } else if (tail_eq(st.tag_tail, st.tag_len, "</think>")) {
++            st.in_think = 0;
++            st.anchor_done = 1; // crucial for effort="off" prefill "<think></think>"!
++        } else if (tail_eq(st.tag_tail, st.tag_len, "<tool_call>")) {
++            st.in_tool_call = 1;
++        } else if (tail_eq(st.tag_tail, st.tag_len, "</tool_call>")) {
++            st.in_tool_call = 0;
++        }
++
++        if (!is_prefill) {
++            if (c == '\n') {
++                if (st.prev_nl) {
++                    // Blank line unsticks any unmatched inline backtick / paren / URL / quote
++                    st.in_inline_code = 0;
++                    st.paren_depth    = 0;
++                    st.in_url         = 0;
++                    st.in_quoted_en   = 0;
++                }
++                st.prev_nl = 1;
++            } else if (c != '\r') {
++                st.prev_nl = 0;
++            }
++
++            if (c == '`') {
++                ++st.tick_run;
++                if (st.tick_run == 3) {
++                    st.in_code_fence ^= 1;
++                    st.in_inline_code = 0;
++                    st.tick_run = 0;
++                }
++            } else {
++                if (st.tick_run == 1 && !st.in_code_fence) { st.in_inline_code ^= 1; }
++                st.tick_run = 0;
++            }
++
++            if (!st.in_code_fence && !st.in_inline_code) {
++                if (tail_eq(st.url_tail, st.url_len, "http://") || tail_eq(st.url_tail, st.url_len, "https://")) {
++                    st.in_url = 1;
++                }
++                if (c == '"')  { st.in_quoted_en ^= 1; }
++                if (c == '\n') { st.in_quoted_en = 0; }
++                if (c == '(')  { if (st.paren_depth < 7) ++st.paren_depth; }
++                if (c == ')')  { if (st.paren_depth > 0) --st.paren_depth; }
++            }
++        }
++
++        // UTF-8 streaming automaton (tracks incomplete trailing bytes across token boundaries)
++        if (st.utf8_len == 0) {
++            const size_t seq = common_utf8_sequence_length(uc);
++            if (seq == 1) {
++                if (!is_prefill && st.in_url && cp_is_url_break(uc)) { st.in_url = 0; }
++                push_cp(st, uc);
++            } else if (seq >= 2 && seq <= 4) {
++                st.utf8_buf[0] = uc;
++                st.utf8_len = 1;
++            }
++        } else {
++            if ((uc & 0xC0u) != 0x80u) {
++                st.utf8_len = 0;
++                const size_t seq = common_utf8_sequence_length(uc);
++                if (seq == 1) push_cp(st, uc);
++                else if (seq >= 2 && seq <= 4) { st.utf8_buf[0] = uc; st.utf8_len = 1; }
++            } else {
++                st.utf8_buf[st.utf8_len++] = uc;
++                const size_t need = common_utf8_sequence_length(st.utf8_buf[0]);
++                if (st.utf8_len == need) {
++                    const std::string_view sv(reinterpret_cast<const char *>(st.utf8_buf), st.utf8_len);
++                    const auto r = common_parse_utf8_codepoint(sv, 0);
++                    st.utf8_len = 0;
++                    if (r.status == utf8_parse_result::SUCCESS) {
++                        if (!is_prefill) {
++                            if (st.in_url && cp_is_url_break(r.codepoint)) { st.in_url = 0; }
++                            if (r.codepoint == 0xFF08 && st.paren_depth < 7) ++st.paren_depth; // （
++                            if (r.codepoint == 0xFF09 && st.paren_depth > 0) --st.paren_depth; // ）
++                        }
++                        push_cp(st, r.codepoint);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static bool lookup_cp_ban(const jp_guard_rules & rules, uint32_t cp, float & out_bias) {
++    auto it = std::lower_bound(rules.cp_bans.begin(), rules.cp_bans.end(), cp,
++        [](const jp_guard_cp_ban & e, uint32_t v) { return e.codepoint < v; });
++    if (it != rules.cp_bans.end() && it->codepoint == cp) { out_bias = it->bias; return true; }
++    return false;
++}
++
++struct jp_guard_ctx {
++    std::shared_ptr<const jp_guard_rules> rules;
++    jp_guard_state init_state;
++    jp_guard_state st;
++    bool  force_anchor   = false;
++    bool  anchor_only    = false;
++    float think_en_scale = 0.5f;
++    bool  passthrough    = false; // true while rbudget == REASONING_BUDGET_FORCING
++};
++
++static const char * jp_guard_name(const llama_sampler *) { return "jp-guard"; }
++
++static void jp_guard_accept(llama_sampler * smpl, llama_token tok) {
++    auto * ctx = static_cast<jp_guard_ctx *>(smpl->ctx);
++    if (!ctx->st.enabled || !ctx->rules) return;
++    if (ctx->st.user_lang_jp && ctx->st.in_think && ctx->force_anchor && !ctx->st.anchor_done) {
++        if (ctx->st.anchor_pos < ctx->rules->anchor_toks.size() &&
++            tok == ctx->rules->anchor_toks[ctx->st.anchor_pos]) {
++            ++ctx->st.anchor_pos;
++            if (ctx->st.anchor_pos >= ctx->rules->anchor_toks.size()) { ctx->st.anchor_done = 1; }
++        } else {
++            ctx->st.anchor_done = 1;
++        }
++    }
++    if (tok >= 0 && (size_t) tok < ctx->rules->pieces.size()) {
++        feed_bytes(ctx->st, ctx->rules->pieces[tok], false);
++    }
++}
++
++template <typename GetIdFn, typename SetLogitFn, typename AddAtFn>
++static void jp_guard_apply_impl(
++        jp_guard_ctx * ctx,
++        size_t n_items,
++        bool direct_idx,
++        GetIdFn && get_id,
++        SetLogitFn && set_logit,
++        AddAtFn && add_at) {
++    if (!ctx->st.enabled || ctx->passthrough || !ctx->rules || n_items == 0) return;
++    const auto & rules = *ctx->rules;
++
++    // 1. Forced JP <think> anchor (ONLY when user_lang_jp && in_think && !anchor_done; finite bias!)
++    if (ctx->st.user_lang_jp && ctx->st.in_think && ctx->force_anchor && !ctx->st.anchor_done &&
++        ctx->st.anchor_pos < rules.anchor_toks.size()) {
++        const llama_token forced = rules.anchor_toks[ctx->st.anchor_pos];
++        for (size_t i = 0; i < n_items; ++i) {
++            if (get_id(i) != forced) { set_logit(i, -1e4f); }
++        }
++        return;
++    }
++
++    // Pure A-only ablation gate ()
++    if (ctx->anchor_only) return;
++
++    // Effective inline-code state prevents off-by-one right after opening single backtick
++    const bool eff_inline = !ctx->st.in_code_fence && ((ctx->st.in_inline_code != 0) ^ (ctx->st.tick_run == 1));
++    const bool suppress_en_prose =
++        ctx->st.user_lang_jp &&
++        !ctx->st.in_code_fence && !eff_inline && !ctx->st.in_url &&
++        !ctx->st.in_tool_call && !ctx->st.in_quoted_en;
++    const bool suppress_cjk_foreign = ctx->st.user_lang_jp && !ctx->st.in_url;
++    const bool suppress_t4_bigrams  = ctx->st.user_lang_jp && !ctx->st.in_url && !ctx->st.in_code_fence && !eff_inline;
++    if (!suppress_cjk_foreign && !suppress_en_prose) return;
++
++    auto add_bias = [&](int32_t tid, float b) {
++        if (tid < 0 || b == 0.0f) return;
++        if (direct_idx && (size_t) tid < n_items && get_id((size_t) tid) == tid) {
++            add_at((size_t) tid, b);
++        } else {
++            for (size_t i = 0; i < n_items; ++i) {
++                if (get_id(i) == tid) { add_at(i, b); break; }
++            }
++        }
++    };
++
++    const float en_think_mul = ctx->st.in_think ? ctx->think_en_scale : 1.0f;
++    const uint32_t prev_cp  = ctx->st.recent_cps[3];
++    const uint32_t prev2_cp = ctx->st.recent_cps[2];
++    auto is_ascii_alpha = [](uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
++    auto is_ascii_alnum = [](uint32_t c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
++    // : only treat digit/./- / as in_ascii_word when preceded by ASCII alnum (blocks 「.kill」/2season/政府-led bypasses while preserving cgroup/memory.high/ipv4!)
++    const bool in_ascii_word = (ctx->st.utf8_len == 0) && prev_cp < 128u && (
++        is_ascii_alpha(prev_cp) || prev_cp == '_' ||
++        (((prev_cp >= '0' && prev_cp <= '9') || prev_cp == '.' || prev_cp == '-' || prev_cp == '/') && is_ascii_alnum(prev2_cp)));
++
++    auto eval_rule_bias = [&](const jp_guard_token_rule & r, float & out_bias) -> bool {
++        if (r.cls == JP_CLS_EN_FUNC || r.cls == JP_CLS_EN_CONT) {
++            if (!suppress_en_prose || en_think_mul == 0.0f) return false;
++            // Never corrupt compound ASCII identifiers/paths (e.g. c+group -> cgroup, memory.high, /sys/fs/cgroup)
++            if (in_ascii_word && (r.flags & JP_FLAG_LEADING_SPACE) == 0u) return false;
++            out_bias = r.bias * en_think_mul;
++            return out_bias != 0.0f;
++        }
++        if (r.cls == JP_CLS_T4_WORD) {
++            if (!suppress_t4_bigrams) return false;
++            out_bias = r.bias;
++            return true;
++        }
++        if (suppress_cjk_foreign) {
++            out_bias = r.bias;
++            return true;
++        }
++        return false;
++    };
++
++    // 2. O(K) token rules on full vocab, or O(M log K) binary-search on small candidate arrays (e.g. DFlash2 top-k)
++    if (direct_idx) {
++        for (const auto & r : rules.token_rules) {
++            float b = 0.0f;
++            if (eval_rule_bias(r, b) &&
++                r.token_id >= 0 && (size_t) r.token_id < n_items && get_id((size_t) r.token_id) == r.token_id) {
++                add_at((size_t) r.token_id, b);
++            }
++        }
++    } else if (n_items <= 4096) {
++        for (size_t i = 0; i < n_items; ++i) {
++            const int32_t tid = get_id(i);
++            auto it = std::lower_bound(rules.token_rules.begin(), rules.token_rules.end(), tid,
++                [](const jp_guard_token_rule & e, int32_t v) { return e.token_id < v; });
++            float b = 0.0f;
++            if (it != rules.token_rules.end() && it->token_id == tid && eval_rule_bias(*it, b)) {
++                add_at(i, b);
++            }
++        }
++    } else {
++        for (const auto & r : rules.token_rules) {
++            float b = 0.0f;
++            if (eval_rule_bias(r, b)) {
++                add_bias(r.token_id, b);
++            }
++        }
++    }
++
++    // 3. Unambiguous shared-kanji CN bigrams conditioned on trailing codepoint (JP turns only)
++    if (suppress_t4_bigrams && ctx->st.recent_cps[3] != 0) {
++        const uint32_t pcp = ctx->st.recent_cps[3];
++        auto it = std::lower_bound(rules.bigrams.begin(), rules.bigrams.end(), pcp,
++            [](const jp_guard_bigram & e, uint32_t v) { return e.prev_cp < v; });
++        for (; it != rules.bigrams.end() && it->prev_cp == pcp; ++it) {
++            add_bias(it->cur_token, it->bias);
++        }
++    }
++
++    // 4. Pre-indexed 4-byte UTF-8 continuation automaton (~500x faster,  guard)
++    if (suppress_cjk_foreign && ctx->st.utf8_len > 0) {
++        const size_t need = common_utf8_sequence_length(ctx->st.utf8_buf[0]);
++        if (need > ctx->st.utf8_len && need <= 4) {
++            const size_t rem = need - ctx->st.utf8_len;
++            for (int32_t tid : rules.cont_tokens) {
++                const auto & pc = rules.pieces[tid];
++                if (pc.size() < rem) continue;
++                uint8_t tmp[4];
++                std::memcpy(tmp, ctx->st.utf8_buf, ctx->st.utf8_len);
++                bool ok = true;
++                for (size_t k = 0; k < rem; ++k) {
++                    const unsigned char b = static_cast<unsigned char>(pc[k]);
++                    if ((b & 0xC0u) != 0x80u) { ok = false; break; }
++                    tmp[ctx->st.utf8_len + k] = b;
++                }
++                if (!ok) continue;
++                const auto pr = common_parse_utf8_codepoint(
++                    std::string_view(reinterpret_cast<const char *>(tmp), need), 0);
++                float bias = 0.0f;
++                if (pr.status == utf8_parse_result::SUCCESS && lookup_cp_ban(rules, pr.codepoint, bias)) {
++                    add_bias(tid, bias);
++                }
++            }
++        }
++    }
++}
++
++static void jp_guard_apply(llama_sampler * smpl, llama_token_data_array * cur_p) {
++    auto * ctx = static_cast<jp_guard_ctx *>(smpl->ctx);
++    if (!ctx->rules || cur_p->size == 0) return;
++    const bool direct_idx = (cur_p->size == (size_t) ctx->rules->n_vocab && cur_p->data[0].id == 0);
++    jp_guard_apply_impl(
++        ctx, cur_p->size, direct_idx,
++        [&](size_t i)          { return cur_p->data[i].id; },
++        [&](size_t i, float v) { cur_p->data[i].logit = v; },
++        [&](size_t i, float b) { cur_p->data[i].logit += b; });
++}
++
++static void jp_guard_reset(llama_sampler * smpl) {
++    auto * ctx = static_cast<jp_guard_ctx *>(smpl->ctx);
++    ctx->st = ctx->init_state;
++    ctx->passthrough = false;
++}
++
++static llama_sampler_i jp_guard_i;
++
++static llama_sampler * jp_guard_clone(const llama_sampler * smpl) {
++    const auto * ctx = static_cast<const jp_guard_ctx *>(smpl->ctx);
++    return llama_sampler_init(&jp_guard_i, new jp_guard_ctx(*ctx));
++}
++
++static void jp_guard_free(llama_sampler * smpl) {
++    delete static_cast<jp_guard_ctx *>(smpl->ctx);
++}
++
++static struct jp_guard_iface_init {
++    jp_guard_iface_init() {
++        jp_guard_i = {
++            jp_guard_name,
++            jp_guard_accept,
++            jp_guard_apply,
++            jp_guard_reset,
++            jp_guard_clone,
++            jp_guard_free,
++            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
++        };
++    }
++} s_jp_guard_iface_init;
++
++} // namespace
++
++std::shared_ptr<const jp_guard_rules> common_jp_guard_load_rules(
++        const std::string & path,
++        const llama_vocab * vocab,
++        const std::string & anchor_text) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        LOG_ERR("jp-guard: failed to open %s\n", path.c_str());
++        return nullptr;
++    }
++    jpg1_header h{};
++    f.read(reinterpret_cast<char *>(&h), sizeof(h));
++    if (!f || std::memcmp(h.magic, "JPG1", 4) != 0 || h.version != 1) {
++        LOG_ERR("jp-guard: bad header in %s\n", path.c_str());
++        return nullptr;
++    }
++    auto r = std::make_shared<jp_guard_rules>();
++    r->n_vocab = (int32_t) h.n_vocab;
++    r->token_rules.resize(h.n_token_rules);
++    r->cp_bans.resize(h.n_cp_bans);
++    r->bigrams.resize(h.n_bigrams);
++    r->anchor_toks.resize(h.n_anchor_toks);
++    if (h.n_token_rules) f.read(reinterpret_cast<char *>(r->token_rules.data()), h.n_token_rules * sizeof(jp_guard_token_rule));
++    if (h.n_cp_bans)     f.read(reinterpret_cast<char *>(r->cp_bans.data()),     h.n_cp_bans     * sizeof(jp_guard_cp_ban));
++    if (h.n_bigrams)     f.read(reinterpret_cast<char *>(r->bigrams.data()),     h.n_bigrams     * sizeof(jp_guard_bigram));
++    if (h.n_anchor_toks) f.read(reinterpret_cast<char *>(r->anchor_toks.data()), h.n_anchor_toks * sizeof(llama_token));
++    if (!f) {
++        LOG_ERR("jp-guard: truncated %s\n", path.c_str());
++        return nullptr;
++    }
++
++    // Tokenize anchor via true Qwen4 BPE
++    if (!anchor_text.empty()) {
++        r->anchor_toks = common_tokenize(vocab, anchor_text, false, false);
++    }
++
++    // Cache pieces WITH special=true + pre-index UTF-8 continuation tokens
++    const int32_t n_tok = llama_vocab_n_tokens(vocab);
++    r->pieces.resize(n_tok);
++    bool seen_think = false, seen_ethink = false, seen_tool = false, seen_etool = false;
++    for (int32_t i = 0; i < n_tok; ++i) {
++        r->pieces[i] = common_token_to_piece(vocab, i, true);
++        const auto & p = r->pieces[i];
++        if (!p.empty() && ((static_cast<unsigned char>(p[0]) & 0xC0u) == 0x80u)) {
++            r->cont_tokens.push_back(i);
++        }
++        if (p == "<think>")      seen_think  = true;
++        if (p == "</think>")     seen_ethink = true;
++        if (p == "<tool_call>")  seen_tool   = true;
++        if (p == "</tool_call>") seen_etool  = true;
++    }
++    if (!seen_think || !seen_ethink) {
++        LOG_ERR("jp-guard: self-check FAILED: missing <think>=%d or </think>=%d in vocab pieces! Disabling.\n",
++                (int) seen_think, (int) seen_ethink);
++        return nullptr;
++    }
++    LOG_INF("jp-guard: loaded %s (rules=%u, cp_bans=%u, bigrams=%u, cont_toks=%zu, anchor_toks=%zu, tags=%d/%d/%d/%d)\n",
++            path.c_str(), h.n_token_rules, h.n_cp_bans, h.n_bigrams, r->cont_tokens.size(), r->anchor_toks.size(),
++            (int) seen_think, (int) seen_ethink, (int) seen_tool, (int) seen_etool);
++    return r;
++}
++
++bool common_jp_guard_detect_foreign_optout(std::string_view u) {
++    if (u.empty()) return false;
++    static const char * k_foreign[] = {
++        "中国語に", "中国語で", "中国語訳", "中国語（", "簡体字に", "簡体字で", "簡体字）",
++        "繁体字に", "繁体字で", "in Chinese", "In Chinese", "translate to Chinese",
++        "韓国語に", "韓国語で", "韓国語訳", "ハングルで", "in Korean", "In Korean", "translate to Korean",
++        "ロシア語", "アラビア語", "タイ語", "ヒンディー語", "ヘブライ語", "ベトナム語", "ギリシャ語", "キリル文字",
++        "in Russian", "In Russian", "translate to Russian",
++        "in Arabic", "In Arabic", "translate to Arabic",
++        "in Thai", "In Thai", "translate to Thai",
++        "in Hindi", "In Hindi", "translate to Hindi",
++        "in Hebrew", "In Hebrew", "translate to Hebrew",
++        "in Vietnamese", "In Vietnamese", "translate to Vietnamese",
++        "in Greek", "In Greek", "translate to Greek",
++    };
++    for (const char * p : k_foreign) {
++        if (u.find(p) != std::string_view::npos) return true;
++    }
++    return false;
++}
++
++bool common_jp_guard_detect_user_jp(std::string_view u) {
++    if (u.empty() || !has_kana(u)) return false;
++    if (common_jp_guard_detect_foreign_optout(u)) return false;
++    static const char * k_en_optout[] = {
++        "英語で", "英文で", "英語に", "英語訳", "in English", "In English", "English only",
++        "translate to English", "Translate to English", "Translate to ",
++    };
++    for (const char * p : k_en_optout) {
++        if (u.find(p) != std::string_view::npos) return false;
++    }
++    return true;
++}
++
++llama_sampler * common_jp_guard_init(
++        std::shared_ptr<const jp_guard_rules> rules,
++        bool guard_enabled,
++        bool user_lang_jp,
++        bool force_think_anchor,
++        bool anchor_only,
++        float think_en_scale) {
++    auto * ctx = new jp_guard_ctx{};
++    ctx->rules          = std::move(rules);
++    ctx->st.enabled     = (guard_enabled && ctx->rules) ? 1 : 0;
++    ctx->st.user_lang_jp = user_lang_jp ? 1 : 0;
++    ctx->force_anchor   = force_think_anchor;
++    ctx->anchor_only    = anchor_only;
++    ctx->think_en_scale = think_en_scale;
++    ctx->init_state     = ctx->st;
++    return llama_sampler_init(&jp_guard_i, ctx);
++}
++
++bool common_jp_guard_is_enabled(const llama_sampler * smpl) {
++    return smpl && static_cast<const jp_guard_ctx *>(smpl->ctx)->st.enabled != 0;
++}
++
++bool common_jp_guard_is_user_lang_jp(const llama_sampler * smpl) {
++    return smpl && static_cast<const jp_guard_ctx *>(smpl->ctx)->st.user_lang_jp != 0;
++}
++
++bool common_jp_guard_is_forcing_anchor(const llama_sampler * smpl) {
++    if (!smpl) return false;
++    const auto * c = static_cast<const jp_guard_ctx *>(smpl->ctx);
++    return c->st.enabled && c->st.user_lang_jp && c->force_anchor && c->st.in_think && !c->st.anchor_done &&
++           c->rules && c->st.anchor_pos < c->rules->anchor_toks.size();
++}
++
++void common_jp_guard_set_passthrough(llama_sampler * smpl, bool p) {
++    if (smpl) static_cast<jp_guard_ctx *>(smpl->ctx)->passthrough = p;
++}
++
++void common_jp_guard_accept_prefill(llama_sampler * smpl, llama_token tok) {
++    if (!smpl) return;
++    auto * c = static_cast<jp_guard_ctx *>(smpl->ctx);
++    if (!c->st.enabled || !c->rules) return;
++    if (tok >= 0 && (size_t) tok < c->rules->pieces.size()) {
++        feed_bytes(c->st, c->rules->pieces[tok], true);
++    }
++    c->init_state = c->st;
++}
++
++void common_jp_guard_apply_logits(llama_sampler * smpl, float * logits, int32_t n_vocab) {
++    if (!smpl || !logits || n_vocab <= 0) return;
++    auto * ctx = static_cast<jp_guard_ctx *>(smpl->ctx);
++    jp_guard_apply_impl(
++        ctx, (size_t) n_vocab, true,
++        [](size_t i)           { return static_cast<int32_t>(i); },
++        [&](size_t i, float v) { logits[i] = v; },
++        [&](size_t i, float b) { logits[i] += b; });
++}
+diff --git a/common/jp-guard.h b/common/jp-guard.h
+new file mode 100644
+index 00000000..e9c4fe0b
+--- /dev/null
++++ b/common/jp-guard.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++#include "llama.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++enum jp_guard_cls : uint8_t {
++    JP_CLS_NONE      = 0,
++    JP_CLS_T1_CN     = 1, // non-JIS2004/CP932 CJK (-12)
++    JP_CLS_T2_JIS04  = 2, // JIS2004 \ CP932 (-8)
++    JP_CLS_T3_RAD    = 3, // JIS L2 simplified/radicals: 冲决并从儿范个广厂无 (-10)
++    JP_CLS_T4_WORD   = 4, // Exact shared-kanji CN-only single token (-10)
++    JP_CLS_T5_FOR    = 5, // Foreign scripts / multi-Greek (-12)
++    JP_CLS_EN_FUNC   = 6, // EN prose function words + contractions in IN_JP_PROSE (-10)
++    JP_CLS_EN_CONT   = 7, // EN prose content words in IN_JP_PROSE (-8)
++};
++
++static constexpr uint8_t JP_FLAG_LEADING_SPACE = 1u << 0;
++
++struct jp_guard_token_rule {
++    int32_t token_id;
++    uint8_t cls;
++    uint8_t flags;
++    int16_t reserved;
++    float   bias;
++};
++
++struct jp_guard_cp_ban {
++    uint32_t codepoint;
++    float    bias;
++};
++
++struct jp_guard_bigram {
++    uint32_t prev_cp;
++    int32_t  cur_token;
++    float    bias;
++};
++
++struct jp_guard_rules {
++    int32_t n_vocab = 0;
++    std::vector<jp_guard_token_rule> token_rules; // sorted by token_id
++    std::vector<jp_guard_cp_ban>     cp_bans;     // sorted by codepoint
++    std::vector<jp_guard_bigram>     bigrams;     // sorted by (prev_cp, cur_token)
++    std::vector<llama_token>         anchor_toks; // BPE-tokenized via common_tokenize()
++    std::vector<int32_t>             cont_tokens; // pre-indexed UTF-8 0x80..0xBF continuation tokens
++    std::vector<std::string>         pieces;      // cached pieces with special=true
++};
++
++struct jp_guard_state {
++    uint8_t  enabled         = 0; // master guard active (false on explicit opt-out)
++    uint8_t  user_lang_jp    = 0; // true iff last user turn has kana & no explicit EN/CN/KR opt-out
++    uint8_t  in_think        = 0;
++    uint8_t  anchor_pos      = 0;
++    uint8_t  anchor_done     = 0;
++    uint8_t  in_tool_call    = 0;
++    uint8_t  in_code_fence   = 0;
++    uint8_t  in_inline_code  = 0;
++    uint8_t  in_url          = 0;
++    uint8_t  in_quoted_en    = 0;
++    uint8_t  paren_depth     = 0;
++    uint8_t  tick_run        = 0;
++    uint8_t  prev_nl         = 0;
++    uint8_t  utf8_len        = 0;
++    uint8_t  utf8_buf[4]     = {};
++    uint32_t recent_cps[4]   = {};
++    uint8_t  tag_len         = 0;
++    char     tag_tail[16]    = {};
++    uint8_t  url_len         = 0;
++    char     url_tail[8]     = {};
++};
++
++std::shared_ptr<const jp_guard_rules> common_jp_guard_load_rules(
++        const std::string & path,
++        const llama_vocab * vocab,
++        const std::string & anchor_text);
++
++// True iff last user message has Japanese Hiragana/Katakana AND does NOT explicitly ask for EN/CN/KR output.
++bool common_jp_guard_detect_user_jp(std::string_view last_user_text);
++
++// True iff last user message explicitly requests Chinese/Korean/foreign script output (disables T1-T5 + Patch C too).
++bool common_jp_guard_detect_foreign_optout(std::string_view last_user_text);
++
++struct llama_sampler * common_jp_guard_init(
++        std::shared_ptr<const jp_guard_rules> rules,
++        bool guard_enabled,
++        bool user_lang_jp,
++        bool force_think_anchor,
++        bool anchor_only,
++        float think_en_scale);
++
++bool common_jp_guard_is_enabled(const struct llama_sampler * smpl);
++bool common_jp_guard_is_user_lang_jp(const struct llama_sampler * smpl);
++bool common_jp_guard_is_forcing_anchor(const struct llama_sampler * smpl);
++void common_jp_guard_set_passthrough(struct llama_sampler * smpl, bool passthrough);
++void common_jp_guard_accept_prefill(struct llama_sampler * smpl, llama_token tok);
++
++// Helper for speculative draft: applies jp_guard in-place over raw full-vocab logits BEFORE top_k=10.
++void common_jp_guard_apply_logits(struct llama_sampler * smpl, float * logits, int32_t n_vocab);
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 6278ec2d..1cadba70 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "common.h"
+ #include "fit.h"
++#include "jp-guard.h"
+ #include "log.h"
+ #include "reasoning-budget.h"
+ 
+@@ -12,6 +13,7 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstring>
++#include <mutex>
+ #include <random>
+ #include <unordered_map>
+ #include <vector>
+@@ -114,6 +116,7 @@ struct common_sampler {
+ 
+     struct llama_sampler * grmr;
+     struct llama_sampler * rbudget;
++    struct llama_sampler * jp_guard;
+     struct llama_sampler * chain;
+ 
+     ring_buffer<llama_token> prev;
+@@ -131,6 +134,9 @@ struct common_sampler {
+     void reset() {
+         prev.clear();
+ 
++        if (jp_guard) {
++            llama_sampler_reset(jp_guard);
++        }
+         llama_sampler_reset(chain);
+     }
+ 
+@@ -222,6 +228,7 @@ struct common_sampler * common_sampler_init(
+ 
+     llama_sampler * grmr = nullptr;
+     llama_sampler * rbudget = nullptr;
++    llama_sampler * jp_guard = nullptr;
+     llama_sampler * chain = llama_sampler_chain_init(lparams);
+ 
+     std::vector<llama_sampler *> samplers;
+@@ -341,6 +348,49 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
++    // Patch D: stateful Japanese guard sampler (sibling to rbudget; fed prefill_tokens + generated tokens only)
++    if (!params.jp_guard_rules_path.empty()) {
++        static std::mutex s_jp_rules_mtx;
++        static std::string s_jp_rules_path;
++        static std::string s_jp_rules_anchor;
++        static const llama_vocab * s_jp_rules_vocab = nullptr;
++        static std::shared_ptr<const jp_guard_rules> s_jp_rules_cache;
++
++        std::shared_ptr<const jp_guard_rules> rules;
++        {
++            std::lock_guard<std::mutex> lk(s_jp_rules_mtx);
++            if (!s_jp_rules_cache ||
++                s_jp_rules_path   != params.jp_guard_rules_path ||
++                s_jp_rules_anchor != params.jp_guard_anchor ||
++                s_jp_rules_vocab  != vocab) {
++                s_jp_rules_cache  = common_jp_guard_load_rules(params.jp_guard_rules_path, vocab, params.jp_guard_anchor);
++                s_jp_rules_path   = params.jp_guard_rules_path;
++                s_jp_rules_anchor = params.jp_guard_anchor;
++                s_jp_rules_vocab  = vocab;
++            }
++            rules = s_jp_rules_cache;
++        }
++
++        if (rules) {
++            const bool foreign_optout = common_jp_guard_detect_foreign_optout(params.last_user_text);
++            const bool guard_active   = params.jp_guard_enabled && !foreign_optout;
++            const bool user_jp        = guard_active && common_jp_guard_detect_user_jp(params.last_user_text);
++            const bool is_tool_call   = (params.grammar.type == COMMON_GRAMMAR_TYPE_TOOL_CALLS);
++
++            jp_guard = common_jp_guard_init(
++                rules,
++                guard_active,
++                user_jp,
++                params.jp_guard_think_anchor && !is_tool_call,
++                params.jp_guard_anchor_only,
++                is_tool_call ? 0.0f : params.jp_guard_think_en_scale);
++
++            for (const auto & token : prefill_tokens) {
++                common_jp_guard_accept_prefill(jp_guard, token);
++            }
++        }
++    }
++
+     // logit bias: user biases + model suppress tokens (-INFINITY)
+     {
+         std::vector<llama_logit_bias> merged = params.logit_bias;
+@@ -447,6 +497,12 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
++    if (common_jp_guard_is_enabled(jp_guard) && params.backend_sampling) {
++        LOG_WRN("%s: backend sampling is not compatible with jp-guard, disabling\n", __func__);
++
++        params.backend_sampling = false;
++    }
++
+     // "?"-named samplers come from llama_sampler_init_empty and do not change the candidates
+     int32_t k_first = 0;
+     if (smpl_top_k && params.top_k > 0 && !params.backend_sampling) {
+@@ -462,16 +518,17 @@ struct common_sampler * common_sampler_init(
+     }
+ 
+     auto * result = new common_sampler {
+-        /* .params  = */ params,
+-        /* .grmr    = */ grmr,
+-        /* .rbudget = */ rbudget,
+-        /* .chain   = */ chain,
+-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+-        /* .cur     = */ {},
+-        /* .cur_p   = */ {},
++        /* .params   = */ params,
++        /* .grmr     = */ grmr,
++        /* .rbudget  = */ rbudget,
++        /* .jp_guard = */ jp_guard,
++        /* .chain    = */ chain,
++        /* .prev     = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
++        /* .cur      = */ {},
++        /* .cur_p    = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+-        /* .k_first = */ k_first,
++        /* .rng      = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .k_first  = */ k_first,
+     };
+ 
+     return result;
+@@ -484,6 +541,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
+ 
+     llama_sampler_free(gsmpl->grmr);
+     llama_sampler_free(gsmpl->rbudget);
++    llama_sampler_free(gsmpl->jp_guard);
+     llama_sampler_free(gsmpl->chain);
+ 
+     delete gsmpl;
+@@ -533,6 +591,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
+         llama_sampler_accept(gsmpl->grmr, token);
+     }
+ 
++    if (gsmpl->jp_guard && is_generated) {
++        llama_sampler_accept(gsmpl->jp_guard, token);
++    }
++
+     llama_sampler_accept(gsmpl->chain, token);
+ 
+     gsmpl->prev.push_back(token);
+@@ -548,15 +610,16 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+ 
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+     return new common_sampler {
+-        /* .params  = */ gsmpl->params,
+-        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+-        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+-        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+-        /* .prev    = */ gsmpl->prev,
+-        /* .cur     = */ gsmpl->cur,
+-        /* .cur_p   = */ gsmpl->cur_p,
+-        /* .rng     = */ gsmpl->rng,
+-        /* .k_first = */ gsmpl->k_first,
++        /* .params   = */ gsmpl->params,
++        /* .grmr     = */ llama_sampler_clone(gsmpl->grmr),
++        /* .rbudget  = */ llama_sampler_clone(gsmpl->rbudget),
++        /* .jp_guard = */ llama_sampler_clone(gsmpl->jp_guard),
++        /* .chain    = */ llama_sampler_clone(gsmpl->chain),
++        /* .prev     = */ gsmpl->prev,
++        /* .cur      = */ gsmpl->cur,
++        /* .cur_p    = */ gsmpl->cur_p,
++        /* .rng      = */ gsmpl->rng,
++        /* .k_first  = */ gsmpl->k_first,
+     };
+ }
+ 
+@@ -567,10 +630,12 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+ 
+     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
+     GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
++    GGML_ASSERT((src->jp_guard == nullptr) == (dst->jp_guard == nullptr));
+ 
+-    llama_sampler_copy(src->grmr,    dst->grmr);
+-    llama_sampler_copy(src->rbudget, dst->rbudget);
+-    llama_sampler_copy(src->chain,   dst->chain);
++    llama_sampler_copy(src->grmr,     dst->grmr);
++    llama_sampler_copy(src->rbudget,  dst->rbudget);
++    llama_sampler_copy(src->jp_guard, dst->jp_guard);
++    llama_sampler_copy(src->chain,    dst->chain);
+ 
+     dst->params     = src->params;
+     dst->prev       = src->prev;
+@@ -636,6 +701,14 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+     return gsmpl->chain;
+ }
+ 
++struct llama_sampler * common_sampler_get_jp_guard(const struct common_sampler * gsmpl) {
++    if (!gsmpl) {
++        return nullptr;
++    }
++
++    return gsmpl->jp_guard;
++}
++
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+     llama_synchronize(ctx);
+ 
+@@ -644,14 +717,30 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+ 
+     llama_token id = LLAMA_TOKEN_NULL;
+ 
+-    auto & grmr  = gsmpl->grmr;
+-    auto & rbudget = gsmpl->rbudget;
+-    auto & chain = gsmpl->chain;
+-    auto & cur_p = gsmpl->cur_p; // initialized by set_logits
++    auto & grmr     = gsmpl->grmr;
++    auto & rbudget  = gsmpl->rbudget;
++    auto & jp_guard = gsmpl->jp_guard;
++    auto & chain    = gsmpl->chain;
++    auto & cur_p    = gsmpl->cur_p; // initialized by set_logits
+ 
+     // the reasoning budget changes logits only while forcing, the grammar only when applied first
+-    const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
+-                           !(grammar_first && grammar_should_apply(gsmpl));
++    const bool rbudget_forcing = rbudget != nullptr && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING;
++    const bool jp_active = common_jp_guard_is_enabled(jp_guard);
++    const bool jp_inplace = jp_active && !rbudget_forcing && !grammar_should_apply(gsmpl) &&
++                            llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
++                            llama_get_sampled_logits_ith(ctx, idx) == nullptr;
++    bool jp_applied_inplace = false;
++    if (jp_inplace) {
++        if (float * raw_logits = llama_get_logits_ith(ctx, idx)) {
++            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++            common_jp_guard_set_passthrough(jp_guard, false);
++            common_jp_guard_apply_logits(jp_guard, raw_logits, n_vocab);
++            jp_applied_inplace = true;
++        }
++    }
++    const bool use_top_k = !rbudget_forcing &&
++                           !(grammar_first && grammar_should_apply(gsmpl)) &&
++                           (!jp_active || jp_applied_inplace);
+ 
+     gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
+ 
+@@ -665,6 +754,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+ 
+             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
++            GGML_ASSERT(!common_jp_guard_is_enabled(gsmpl->jp_guard) && "using jp-guard in combination with backend sampling is not supported");
+ 
+             for (size_t i = 0; i < cur_p.size; ++i) {
+                 if (cur_p.data[i].id == id) {
+@@ -680,6 +770,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     // apply reasoning budget first
+     llama_sampler_apply(rbudget, &cur_p);
+ 
++    if (jp_guard && !jp_applied_inplace) {
++        common_jp_guard_set_passthrough(jp_guard, rbudget_forcing);
++        llama_sampler_apply(jp_guard, &cur_p);
++    }
++
+     if (grammar_first && grammar_should_apply(gsmpl)) {
+         llama_sampler_apply(grmr, &cur_p);
+     }
+@@ -712,6 +807,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+ 
++    if (jp_guard && !jp_applied_inplace) {
++        common_jp_guard_set_passthrough(jp_guard, rbudget_forcing);
++        llama_sampler_apply(jp_guard, &cur_p);
++    }
++
+     if (grammar_should_apply(gsmpl)) {
+         llama_sampler_apply(grmr,  &cur_p);
+     }
+diff --git a/common/sampling.h b/common/sampling.h
+index a707eaeb..1dd254db 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+ // get the underlying llama_sampler_chain
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ 
++// get the stateful Japanese guard sampler (or nullptr if inactive)
++struct llama_sampler * common_sampler_get_jp_guard(const struct common_sampler * gsmpl);
++
+ // extended sampling implementation:
+ //
+ // - set logits

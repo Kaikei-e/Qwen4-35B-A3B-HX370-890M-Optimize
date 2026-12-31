@@ -1,0 +1,27 @@
+# Model weights, binary vocab tables, perplexity logit dumps, and local corpora
+*.gguf
+*.bin
+*.kld
+*.log
+*.db
+*.sqlite*
+
+# Build artifacts & caches
+*.so
+*.so.*
+src/
+build/
+shader-cache/
+cache-disk/
+models/
+corpora/
+out/
+draft_vocab/
+
+# Local environment & Python bytecode
+.env
+.env.*
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
