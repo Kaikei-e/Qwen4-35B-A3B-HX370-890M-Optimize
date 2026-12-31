@@ -21,6 +21,12 @@ SPEED = [
     ("Decode", [("Japanese, thinking off", 28.73, 29.97), ("Japanese, thinking on", 25.26, 23.90),
                 ("Code, greedy", 35.11, 31.81), ("Code, thinking off", 39.26, 34.73), ("Tool call", 39.39, 31.83)]),
 ]
+# Median seconds per turn, same weights on both sides, from docs/benchmarks.md, section 3: (label, before, after)
+TURN = [
+    ("10K-token context, 200 tokens out", [("Cold prompt", 27.923, 22.792), ("Cached, ~1.2K new", 9.380, 8.281)]),
+    ("Short prompt, 256 tokens out", [("Japanese, thinking off", 11.754, 9.305), ("Japanese, thinking on", 13.441, 11.920),
+                                      ("Code, thinking off", 9.544, 8.055)]),
+]
 VOCAB, DRAFT = 248320, 65536
 
 
@@ -66,6 +72,24 @@ def speed(c):
     return svg(y - 24, "Change in median throughput, v29-turbo to v30", b, c)
 
 
+def turn(c):
+    b = [text(16, 32, "Turns finish sooner on the same model", c["ink"], 18, 700),
+         rect(16, 45, 12, 12, c["line"], r=2), text(34, 56, "Before", c["sec"]),
+         rect(100, 45, 12, 12, c["blue"], r=2), text(118, 56, "After", c["sec"]),
+         text(464, 56, "seconds, lower is better", c["sec"], anchor="end")]
+    k, y = 13.6, 92
+    for group, rows in TURN:
+        b.append(text(16, y, group, c["ink"], 16, 700))
+        y += 26
+        for name, old, new in rows:
+            b += [text(16, y, name, c["ink"]), text(464, y, f"−{(1 - new / old) * 100:.0f}%", c["ink"], 16, 700, "end"),
+                  rect(16, y + 8, old * k, 14, c["line"], r=2), text(16 + old * k + 8, y + 20, f"{old:.1f}", c["sec"]),
+                  rect(16, y + 24, new * k, 14, c["blue"], r=2), text(16 + new * k + 8, y + 37, f"{new:.1f}", c["ink"], 15, 700)]
+            y += 62
+        y += 8
+    return svg(y - 16, "Time per turn before and after the optimizations, same model weights", b, c)
+
+
 def pipeline(c):
     b = [text(120, 32, "CPU", c["ink"], 18, 700, "middle"), text(360, 32, "GPU (Radeon 890M)", c["ink"], 18, 700, "middle")]
     for x, y, name, sub, patch in [
@@ -101,5 +125,5 @@ def draftshort(c):
 
 if __name__ == "__main__":
     for theme, colors in THEMES.items():
-        for fig in (speed, pipeline, draftshort):
+        for fig in (turn, speed, pipeline, draftshort):
             (OUT / f"{fig.__name__}-{theme}.svg").write_text(fig(colors), encoding="utf-8")

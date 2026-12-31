@@ -18,6 +18,13 @@ Key finding: Comparing `v29-turbo` BF16 vs F32 on 81,920 EN tokens proves `--act
 ## 2. Final Head-to-Head ABBA (`n=5`, `PERF_LOGGER` OFF)
 True interleaved ABBA (`A B B A A B B A A B`, `n=5` runs/condition) comparing legacy **`v29-turbo`** (`b13836-turbo` + double-quantized `Q4_K` head/down_exps, `-ub 1024`, `-t 4`) vs certified **`v30`** (`v30-final` + `ja-clean-Q4_K_M` + `--act-type bf16` + `ActiveRows 177k` + `DraftShort 65k` + `-ub 4096 -tb 12` + `MAX_NODES=30`). Overlapping `[min, max]` ranges are labeled **`no diff`**.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/speed-dark.svg">
+    <img src="images/speed-light.svg" width="520" alt="Change in median throughput from v29-turbo to v30. Prefill: 10K cold +31.3%, 10K cached +23.0%. Decode: Japanese thinking off +4.3%, Japanese thinking on -5.4%, code greedy -9.4%, code thinking off -11.5%, tool call -19.2%.">
+  </picture>
+</p>
+
 | Case | `v29-turbo` Median `[min, max]` | `v30` (`ja-clean` + BF16) Median `[min, max]` | Verdict |
 |---|---|---|---|
 | **`agent_10k_cold` Prefill (`10,196` tok)** | `463.6 [458.5, 466.3] tok/s` | **`608.5 [603.1, 609.1] tok/s`** | **`+31.26%`** |
@@ -30,7 +37,30 @@ True interleaved ABBA (`A B B A A B B A A B`, `n=5` runs/condition) comparing le
 | `code_thinkoff` Decode | `39.26 [38.63, 40.22] tok/s` (`14.32 c/s`, `acc 1.71`) | `34.73 [34.24, 34.98] tok/s` (`13.62 c/s`, `acc 1.46`) | `-11.54%` tok/s (`-4.88%` cyc/s) |
 | `tool_call` Decode (`gen_n`: `46` vs `85` tok) | `39.39 [38.20, 39.95] tok/s` (`14.88 c/s`, `acc 1.71`) | `31.83 [31.12, 32.16] tok/s` (`12.88 c/s`, `acc 1.32`) | `-19.19%` tok/s (`-13.43%` cyc/s; `pp +9.6%`) |
 
-> **Honest Trade-Off Note:** On `ja-clean-Q4_K_M`, our Commit 2b (`Q8_0 ActiveRows`) + `DraftShort 65k` boosted raw decode speed by **`+19.1% to +20.6%`** over stock `ja-clean` (`23.17 → 27.60` JP / `28.39 → 34.24` Code before BF16/`nodes=30`). The remaining `-9.4%` to `-11.5%` Code `tok/s` gap versus legacy `v29-turbo` comes from `ja-clean-Q4_K_M` retaining `Q8_0` for dense layers (`+0.535 GB`) and `output.weight` (`+0.182 GB`) — the exact reason `ja-clean` passes all 3 80K 95%CI quality gates while `v29-turbo` fails English. Callers can also override speculative depth per request via flat dotted JSON keys (`"speculative.n_max"` and `"speculative.p_min"`, clamped to `[0, SPEC_NMAX]`): with default `SPEC_NMAX=2`, clients can step down to `"speculative.n_max": 1` on JP prose or `0` to skip drafting entirely; launching with `SPEC_NMAX=3` unlocks `"speculative.n_max": 3` on Code turns (Patch `0005`, verified `+6.2%` on Code).
+> **Honest Trade-Off Note:** On `ja-clean-Q4_K_M`, our Commit 2b (`Q8_0 ActiveRows`) + `DraftShort 65k` boosted raw decode speed by **`+19.1% to +20.6%`** over the same engine and model with both features off (`23.17 → 27.60` JP / `28.39 → 34.24` Code before BF16/`nodes=30`). The remaining `-9.4%` to `-11.5%` Code `tok/s` gap versus legacy `v29-turbo` comes from `ja-clean-Q4_K_M` retaining `Q8_0` for dense layers (`+0.535 GB`) and `output.weight` (`+0.182 GB`) — the exact reason `ja-clean` passes all 3 80K 95%CI quality gates while `v29-turbo` fails English. Callers can also override speculative depth per request via flat dotted JSON keys (`"speculative.n_max"` and `"speculative.p_min"`, clamped to `[0, SPEC_NMAX]`): with default `SPEC_NMAX=2`, clients can step down to `"speculative.n_max": 1` on JP prose or `0` to skip drafting entirely; launching with `SPEC_NMAX=3` unlocks `"speculative.n_max": 3` on Code turns (Patch `0005`, verified `+6.2%` on Code).
+## 3. Same-Model Comparison
+
+Section 2 changes the engine and the model together. This section keeps the weights fixed, so it shows the effect of the optimizations alone. Values are the median `[min, max]` time per turn in seconds, `n=5` per side.
+
+| Case | Weights | Before | After | Change |
+|---|---|---:|---:|---:|
+| 10K cold prompt, 200 tokens out | `v29-turbo` | `27.92 [27.70, 28.67]` | `22.79 [22.43, 23.01]` | `-18.4%` |
+| 10K cached + `~1.2K` new, 200 tokens out | `v29-turbo` | `9.38 [8.79, 9.43]` | `8.28 [8.12, 8.41]` | `-11.7%` |
+| Japanese, thinking off, 256 tokens out | `ja-clean` | `11.75 [11.75, 11.81]` | `9.31 [9.27, 9.48]` | `-20.8%` |
+| Japanese, thinking on, 256 tokens out | `ja-clean` | `13.44 [12.71, 13.57]` | `11.92 [11.59, 11.97]` | `-11.3%` |
+| Code, thinking off, 256 tokens out | `ja-clean` | `9.54 [9.52, 9.60]` | `8.06 [8.01, 8.16]` | `-15.6%` |
+
+What changed in each group:
+
+- **`v29-turbo` weights (10K rows):** from the build at the start of the `v30` work (F32 activations, `-ub 1024`) to the final `v30` engine with `--act-type bf16`, `-ub 2048`, and `-tb 12`.
+- **`ja-clean` weights (short-prompt rows):** from the final `v30` engine with F32 activations and neither `ActiveRows` nor `DraftShort`, to the complete `v30` setup.
+
+Limits of this comparison:
+
+- **Before and after come from separate benchmark sessions** on the same machine within two hours, not from one interleaved ABBA run. The ranges do not overlap in any row.
+- **Neither "before" is stock `llama.cpp`.** Both already include MTP speculative decoding, `jp-guard`, and earlier patches.
+- **Tool calls are left out** because the two sessions generated different numbers of tokens (`48` vs `85`).
+
 ## Reproducing Benchmarks with Public Corpora
 
 ```bash

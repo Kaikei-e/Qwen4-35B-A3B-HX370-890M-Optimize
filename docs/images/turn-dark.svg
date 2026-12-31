@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 454" width="480" height="454" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Time per turn before and after the optimizations, same model weights</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#efefef"/></marker></defs>
+<rect x="0" y="0" width="480" height="454" rx="8" fill="#191919" stroke="none" stroke-width="1.5"/>
+<text x="16" y="32" font-size="18" font-weight="700" text-anchor="start" fill="#efefef">Turns finish sooner on the same model</text>
+<rect x="16" y="45" width="12" height="12" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="34" y="56" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">Before</text>
+<rect x="100" y="45" width="12" height="12" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="118" y="56" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">After</text>
+<text x="464" y="56" font-size="15" font-weight="400" text-anchor="end" fill="#a6a6a6">seconds, lower is better</text>
+<text x="16" y="92" font-size="16" font-weight="700" text-anchor="start" fill="#efefef">10K-token context, 200 tokens out</text>
+<text x="16" y="118" font-size="15" font-weight="400" text-anchor="start" fill="#efefef">Cold prompt</text>
+<text x="464" y="118" font-size="16" font-weight="700" text-anchor="end" fill="#efefef">−18%</text>
+<rect x="16" y="126" width="379.753" height="14" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="403.753" y="138" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">27.9</text>
+<rect x="16" y="142" width="309.971" height="14" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="333.971" y="155" font-size="15" font-weight="700" text-anchor="start" fill="#efefef">22.8</text>
+<text x="16" y="180" font-size="15" font-weight="400" text-anchor="start" fill="#efefef">Cached, ~1.2K new</text>
+<text x="464" y="180" font-size="16" font-weight="700" text-anchor="end" fill="#efefef">−12%</text>
+<rect x="16" y="188" width="127.568" height="14" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="151.568" y="200" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">9.4</text>
+<rect x="16" y="204" width="112.622" height="14" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="136.622" y="217" font-size="15" font-weight="700" text-anchor="start" fill="#efefef">8.3</text>
+<text x="16" y="250" font-size="16" font-weight="700" text-anchor="start" fill="#efefef">Short prompt, 256 tokens out</text>
+<text x="16" y="276" font-size="15" font-weight="400" text-anchor="start" fill="#efefef">Japanese, thinking off</text>
+<text x="464" y="276" font-size="16" font-weight="700" text-anchor="end" fill="#efefef">−21%</text>
+<rect x="16" y="284" width="159.854" height="14" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="183.854" y="296" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">11.8</text>
+<rect x="16" y="300" width="126.548" height="14" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="150.548" y="313" font-size="15" font-weight="700" text-anchor="start" fill="#efefef">9.3</text>
+<text x="16" y="338" font-size="15" font-weight="400" text-anchor="start" fill="#efefef">Japanese, thinking on</text>
+<text x="464" y="338" font-size="16" font-weight="700" text-anchor="end" fill="#efefef">−11%</text>
+<rect x="16" y="346" width="182.798" height="14" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="206.798" y="358" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">13.4</text>
+<rect x="16" y="362" width="162.112" height="14" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="186.112" y="375" font-size="15" font-weight="700" text-anchor="start" fill="#efefef">11.9</text>
+<text x="16" y="400" font-size="15" font-weight="400" text-anchor="start" fill="#efefef">Code, thinking off</text>
+<text x="464" y="400" font-size="16" font-weight="700" text-anchor="end" fill="#efefef">−16%</text>
+<rect x="16" y="408" width="129.798" height="14" rx="2" fill="#7d7d7d" stroke="none" stroke-width="1.5"/>
+<text x="153.798" y="420" font-size="15" font-weight="400" text-anchor="start" fill="#a6a6a6">9.5</text>
+<rect x="16" y="424" width="109.548" height="14" rx="2" fill="#338ced" stroke="none" stroke-width="1.5"/>
+<text x="133.548" y="437" font-size="15" font-weight="700" text-anchor="start" fill="#efefef">8.1</text>
+</svg>

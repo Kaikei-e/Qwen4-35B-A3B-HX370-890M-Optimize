@@ -2,9 +2,9 @@
 
 `llama.cpp` patches, a Docker build, and benchmark tools for running **Qwen4-35B-A3B** on an AMD laptop or mini-PC with an integrated GPU (Vulkan / RADV) and 64 GiB of shared DDR5 memory.
 
-- **Faster prompt processing:** a 10K-token prompt runs at 608.5 tok/s, up from 463.6 tok/s on the previous tuned build (`v29-turbo`).
+- **Faster turns on the same model:** 12–18% less time with a 10K-token context, and 11–21% less with a short prompt.
 - **Quality checked:** perplexity stays within the set limits for Japanese, English, and code.
-- **The cost:** code and tool-call decoding is 9–19% slower than `v29-turbo`, because the adopted model keeps more weights at `Q8_0`.
+- **The cost:** the adopted model is larger than the one in the previous build (`v29-turbo`), so code generation is 9–12% slower than that build.
 
 > [!NOTE]
 > The model is **A3B**. The `A4B` in the repository name is a typo.
@@ -14,10 +14,10 @@
 <summary><b>日本語サマリー</b></summary>
 
 - **内容**：Ryzen AI 9 HX 370 / Radeon 890M / 64 GiB DDR5-5600 で `Qwen4-35B-A3B` を動かすための、`llama.cpp`（`b13836`）用パッチ、Docker ビルド、ベンチマーク一式です。
-- **速くなった点**：10K トークンのプロンプト処理が `463.6 → 608.5 tok/s`（`+31.3%`）、初回ターン全体が `28.38 → 23.46 秒`（`-17.35%`）になりました。比較対象は素の `llama.cpp` ではなく、本プロジェクトの旧構成 `v29-turbo` です。
-- **遅くなった点**：`v29-turbo` 比で、コード生成のデコードは `-9.4%`〜`-11.5%`、ツール呼び出しは `-19.2%` です。採用モデルが密層と `output.weight` を `Q8_0` で保持するためです（ツール呼び出しは生成トークン数も異なります）。
+- **速くなった点**：同じモデルで比べた 1 ターンの所要時間は、10K トークンの文脈で `12〜18%`、短いプロンプトで `11〜21%` 短くなりました。比較の起点は素の `llama.cpp` ではなく、MTP と一部のパッチを適用済みの状態です。
+- **遅くなった点**：品質を優先して、旧構成 `v29-turbo` より大きいモデルに替えました。そのため `v29-turbo` 比では、10K プロンプトの読み込みは `31%` 速い一方、コード生成は `9〜12%` 遅くなっています。
 - **品質**：81,920 トークンの perplexity 評価で、日本語・英語・コードのいずれも基準内でした（公式モデル比 `-6.31%` / `+0.65%` / `+0.51%`、低いほど良い）。
-- **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。上の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
+- **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。`v30` の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
 - **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) に記載しています。
 
 </details>
@@ -28,15 +28,17 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
-    <img src="docs/images/speed-light.svg" width="520" alt="Change in median throughput from v29-turbo to v30. Prefill: 10K cold +31.3%, 10K cached +23.0%. Decode: Japanese thinking off +4.3%, Japanese thinking on -5.4%, code greedy -9.4%, code thinking off -11.5%, tool call -19.2%.">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/turn-dark.svg">
+    <img src="docs/images/turn-light.svg" width="520" alt="Seconds per turn before and after, same model weights. 10K cold prompt: 27.9 to 22.8. 10K cached: 9.4 to 8.3. Short Japanese prompt, thinking off: 11.8 to 9.3. Thinking on: 13.4 to 11.9. Short code prompt: 9.5 to 8.1.">
   </picture>
 </p>
 
-Total time for a cold 10K-token turn (prefill plus 200 generated tokens) fell from 28.38 s to 23.46 s. With `--cache-disk`, restoring that context after a container restart takes 5.16 s instead of 25.56 s.
+Each pair uses the same weights, prompt, and output length, with the median of 5 runs. The 10K pairs use the `v29-turbo` weights and the short-prompt pairs use `ja-clean`. "Before" is not stock `llama.cpp`: it already includes MTP and some of the patches, so the chart shows only what the later optimizations added. See [how each pair was measured](docs/benchmarks.md#3-same-model-comparison).
+
+With `--cache-disk`, restoring a 10K-token context after a container restart takes 5.16 s instead of 25.56 s.
 
 > [!IMPORTANT]
-> - **The baseline is not stock `llama.cpp`.** `v29-turbo` is this project's earlier build, with a more heavily quantized model.
+> - **Changing the model gave some speed back.** `v30` also moved from the smaller `v29-turbo` weights to `ja-clean` for quality. Overall, `v30` still reads a 10K prompt 31% faster than `v29-turbo`, but writes code 9–12% slower. See the [full comparison](docs/benchmarks.md#2-final-head-to-head-abba-n5-perf_logger-off).
 > - **The default Quickstart is not the measured setup.** `v30` was measured with `jp-guard`, `ActiveRows`, and `DraftShort` enabled. All three are off until you [generate their tables](#3-optional-generate-the-feature-tables).
 
 ### Quality
