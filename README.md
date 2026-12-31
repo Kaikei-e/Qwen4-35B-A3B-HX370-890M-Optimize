@@ -7,7 +7,6 @@
 - **The cost:** the adopted model is larger than the one in the previous build (`v29-turbo`), so code generation is 9–12% slower than that build.
 
 > [!NOTE]
-> The model is **A3B**. The `A4B` in the repository name is a typo.
 > This repository contains patches, scripts, and configuration only: no model weights, generated tables, binaries, or corpora.
 
 <details>
