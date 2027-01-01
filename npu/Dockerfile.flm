@@ -1,0 +1,39 @@
+# FastFlowLM v1.0.18 container for AMD XDNA 2 NPU (Ubuntu 26.04, Kernel 7.0+).
+# Fetches the official upstream MIT-licensed .deb from ROCm/FastFlowLM GitHub Releases
+# at build time and verifies its SHA-256 digest (no binary is bundled in this repository).
+#
+# MODEL LICENSE NOTICE:
+#   FastFlowLM itself is MIT-licensed, but LiquidAI's d1:2b / d1:3b decision models
+#   downloaded at runtime by `flm serve --decision ...` are governed by the
+#   LFM Open License v1.0 (free for research/non-commercial and entities < $10M USD
+#   annual revenue; review LICENSE before commercial deployment).
+ARG BASE_IMAGE=ubuntu:26.04
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+ARG FLM_VERSION=1.0.18
+ARG FLM_DEB_URL=https://github.com/ROCm/FastFlowLM/releases/download/v${FLM_VERSION}/fastflowlm_${FLM_VERSION}_ubuntu26.04_amd64.deb
+ARG FLM_DEB_SHA256=1e48b3e9afeb669571da2a1d2848b0b7a7165bdd5dbd8e8253b57cd2c4ad3559
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      libedit2 \
+      libstdc++6 \
+      libuuid1 \
+      libdrm2 \
+      libboost-filesystem1.88.0 \
+    && curl -fsSL "${FLM_DEB_URL}" -o /tmp/flm.deb \
+    && echo "${FLM_DEB_SHA256}  /tmp/flm.deb" | sha256sum -c - \
+    && (apt-get install -y --no-install-recommends /tmp/flm.deb || \
+        (dpkg --force-depends -i /tmp/flm.deb && apt-get -f install -y || true)) \
+    && rm -f /tmp/flm.deb \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/opt/fastflowlm/bin:${PATH}"
+ENV LD_LIBRARY_PATH="/opt/fastflowlm/lib:/usr/lib/x86_64-linux-gnu"
+
+EXPOSE 52625
+ENTRYPOINT ["flm"]
+CMD ["serve", "--decision", "d1:2b", "--host", "0.0.0.0", "--port", "52625"]

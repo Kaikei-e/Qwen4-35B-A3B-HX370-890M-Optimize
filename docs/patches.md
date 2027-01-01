@@ -11,6 +11,7 @@ We explicitly separate what comes from upstream/community pioneers from what was
 | **Model & JP Fidelity** | `Qwen/Qwen4-35B-A3B` (Alibaba Cloud), `unsloth/Qwen4-35B-A3B-GGUF`, and **`satost112/Qwen4-35B-A3B-ja-clean-GGUF`** (SkillBridge Inc.) — the `ja-clean` fine-tune delivers the `-6.31%` JP PPL gain and base cleanliness. | Opt-in stateful in-place C++ **`jp-guard`** sampler (`patches/0004`), and standalone rule/table builders (`tools/`). |
 | **Vulkan / GPU Engine** | `ggml-org/llama.cpp` `b13836` (`--act-type bf16` `#36041`, `--cache-disk`), merged PRs `#36248` (`joelagnel`) & `#36316` (`0cc4m`), plus optional open PRs `#35994` (`nartovm`) & `#36116` (`Vim-01`) **fetched directly from GitHub at Docker build time** (not vendored here). | Custom Vulkan/GLSL kernels (`patches/0002`): **Gated DeltaNet in-place** state update, **`ssm_conv.comp` 2D shared-memory tile** (`-22.8%`), **fused prefill `MOE_WEIGHTED_SUM`** (`-581 ms` to `-780 ms`), **`ActiveRows`** (`Q4_K`/`Q6_K`/`Q8_0`), and target-lossless **`DraftShort 65k`** (`ACT1`, boosting `ja-clean` decode by `+19–21%`). |
 | **CPU, Server & Validation** | `llama.cpp` speculative MTP & `per_layer_token_embd=CPU` architecture; bug diagnosis in Issue `#35291` (`MontyMcK`). | **AVX-512F / AVX2 `IQ4_NL` `get_rows`** SIMD + adaptive prefetch (`patches/0003`), original `#35291` `need_n_rs_seq()` fix (`patches/0004`), per-request `"speculative.n_max"`/`"speculative.p_min"` & `n_max==0` early-out (`patches/0005`), `GGML_VK_MAX_NODES_PER_SUBMIT=30` tuning, and strict **80K 95% CI + ABBA `n=5`** falsification harness (reporting rejected experiments honestly). |
+| **Optional NPU Hybrid (`npu/`)** | `ROCm/FastFlowLM` `v1.0.18` (MIT, fetched at build time) & `LiquidAI/d1-2B` / `d1-3B` (`FastFlowLM/D1-*-NPU2`, **LFM Open License v1.0**, not bundled). | Zero-dependency C++17 sequential HTTP proxy (`npu/gateway/`): template-frequency outlier segmentation, contrast-gated relative-peak rescue, JSON tool-envelope unwrapping, immutable per-session KV-safe LRU cache, and fail-open timeout handling (MIT). See [npu-hybrid.md](npu-hybrid.md). |
 
 ## Hardware & Software Baseline
 
@@ -18,6 +19,7 @@ We explicitly separate what comes from upstream/community pioneers from what was
 |---|---|
 | **CPU** | AMD Ryzen AI 9 HX 370 (4× Zen 5 `CPU 0-3` @ 5.16 GHz AVX-512F + 8× Zen 5c `CPU 4-11` @ 3.29 GHz) |
 | **iGPU** | AMD Radeon 890M (`gfx1150`, RDNA 3.5, 16 CUs, 1024 VGPR/SIMD, 2 MB L2) |
+| **NPU *(Optional, `npu/` only)*** | AMD XDNA 2 NPU (`/dev/accel/accel0`, 8 columns, 50 TOPS, `aie2p`, `amdxdna` + host `libxrt-npu2`) |
 | **Memory** | 64 GiB DDR5-5600 UMA — measured sustained Vulkan GTT read **`87.00 GB/s`**, `copy_rw 74.31 GB/s` |
 | **Graphics Stack** | Linux + Mesa 26.2 (`RADV`, `AMD_VULKAN_ICD=RADV`) |
 | **Engine Base** | `ggml-org/llama.cpp` pinned at `0447d8f3f12628cf0277c253d0e3291a64922957` (`b13836`, 2026-12-30) |
@@ -53,4 +55,11 @@ For scientific transparency, the following hypotheses were benchmarked on `gfx11
 - **DFlash2 (`n=3, 5, 7`)**: Collapsed `cyc/s` to `7.7–13.5` under MoE verification (`+7 ms/tok` memory wall); lost to built-in MTP across JP, Code, and Tool cases.
 - **LoRA multilingual fix (`LPFchan`)**: Slower (~19 tok/s), still leaked Latin words in smoke tests, and `--lora` disables `--cache-disk`.
 - **Double-quantized `v29-turbo` (`output.weight` + `blk.8..31.ffn_down_exps` in `Q4_K`)**: Failed the strict 80K-token 95% CI upper bound on English (`CI_hi = +1.71% > 1.50%`), superseded by `satost112/Qwen4-35B-A3B-ja-clean-Q4_K_M`.
+- **Adaptive Top-K MoE dynamic expert skipping (`v31` follow-up)**: Skipping low-probability experts in `topk_moe.comp` and `mul_mat_vec*.comp` accelerated Code/Tool decode by `+7.5%–16.5%` (`K_MIN=6, P=0.92` / `K_MIN=5, P=0.90`), but **failed** the 80K-token 95% CI upper bound on both English (`+1.69% [+1.20%, +2.17%]`) and Code (`+1.23% [+0.81%, +1.65%]`). Not adopted into `patches/`.
+- **Small-`K` `q8_0` pre-packing shader (`#34187`-style `hc_up_pre` on `gfx1150`)**: Passed F32 exact match (`10/10`) with zero VGPR spills (`24–32 VGPRs`), but measured `-1.0%` main-step throughput on `gfx1150` RADV (hardware-specific no-win; not adopted).
+- **Contiguous `Q8_0` Draft LM head + `MOE_GATE_UP_MAX_TOKENS=4`**: Solo `draft_q8_0` gave `+1.2%–2.2%` bit-exact speedup, but in full ABBA `n=5` combined with `gate_up=4`, 5/7 cases showed `no diff` and the pure main-step gain was only `+0.7%` (not worth added patch complexity over `v30`).
+- **Probabilistic speculative rejection (`temp=0.7`)**: `no diff` on JP and Code in ABBA `n=5`, with `1.1625×` output-length drift on `tool_call` (not adopted).
+- **Cross-token MoE expert deduplication (`batch=3`)**: Profiling showed `15.9–19.5 / 24` (`~80%`) unique experts in early layers (`L00–L02`), leaving too little overlap to amortize sorting/scatter overhead (not adopted).
+- **`2 MiB` Hugepages for CPU `per_layer_token_embd` (`11.52 GiB`)**: Risks OOM contention with co-resident NPU memory under 64 GiB UMA (`MemAvailable ~14–16 GiB`; not adopted).
+- **Small & Large `d3` decision models on NPU (`FastFlowLM v1.0.18`)**: Small `d3` variants (`d3:edge/lite/nano/mini`) lack `state-once` multi-question sharing (`10–25×` slower on 16-span pruning); large `d3:turbo/ultra` (`26–29 GB`) cannot co-reside with `Qwen4-35B-A3B` in 64 GiB UMA. `d1:2b` and `d1:3b` (`state-once`, `2.00–2.92 GiB`) were chosen instead.
 

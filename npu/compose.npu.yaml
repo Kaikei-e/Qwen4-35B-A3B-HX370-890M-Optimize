@@ -1,0 +1,137 @@
+# Opt-in XDNA 2 NPU (FastFlowLM v1.0.18 d1:2b / d1:3b) + C++17 Hybrid Gateway (:8081 -> :8080)
+#
+# LICENSE NOTICE (READ BEFORE USE):
+#   - This repository's gateway & recipes: MIT License.
+#   - ROCm/FastFlowLM v1.0.18 runtime: MIT License (fetched from GitHub Releases at build time).
+#   - LiquidAI d1:2b / d1:3b decision models (FastFlowLM/D1-2B-NPU2, D1-3B-NPU2):
+#     LFM Open License v1.0 — free for research/non-commercial use and commercial entities
+#     with annual revenue below $10,000,000 USD. Entities >= $10M USD require a separate
+#     commercial license from Liquid AI, Inc. See THIRD_PARTY_NOTICES.md.
+#
+# SECURITY & SAFETY WARNINGS:
+#   - Neither flm (:52625) nor npu-hybrid-gateway (:8081) provides built-in auth or TLS.
+#     Keep both strictly bound to 127.0.0.1 unless placed behind an authenticated TLS proxy.
+#   - Least-privilege NPU access: pass only /dev/accel/accel0, RENDER_GID, IPC_LOCK, and
+#     memlock=-1 (never --privileged).
+#   - Pre-prefill pruning is LOSSY compression of tool outputs. Do not enable blindly on
+#     safety-critical, legal, medical, security-audit, or exact-diff verification tasks.
+#     Bypass per request with header `X-NPU-Prune: 0`, or connect directly to :8080.
+#   - UMA CONTENTION RULE: Never run concurrent NPU workloads while Qwen4 is decoding on
+#     the shared DDR5 iGPU (-46% decode collapse). Always run sequentially via this gateway.
+#
+# Usage (from repository root or npu/):
+#   RENDER_GID=$(getent group render | cut -d: -f3) \
+#   XRT_VER=$(basename "$(ls /usr/lib/x86_64-linux-gnu/libxrt_core.so.2.* | head -n1)" | sed 's/libxrt_core\.so\.//') \
+#     docker compose -f npu/compose.npu.yaml up -d --build
+#
+# High-recall mode (d1:3b):
+#   FLM_DECISION_MODEL=d1:3b PRUNE_THRESHOLD=0.25 REL_PEAK_TOPK=0 \
+#     docker compose -f npu/compose.npu.yaml up -d --force-recreate
+
+name: qwen4-npu-hybrid
+
+services:
+  flm:
+    build:
+      context: .
+      dockerfile: Dockerfile.flm
+    image: qwen4-hx370-flm:v1.0.18-npu
+    container_name: qwen4-flm-npu
+    restart: unless-stopped
+    devices:
+      - /dev/accel/accel0:/dev/accel/accel0
+    group_add:
+      - "${RENDER_GID:-992}"
+    cap_add:
+      - IPC_LOCK
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    environment:
+      HOME: /flm-cache
+      FLM_MODEL_PATH: /flm-cache/models
+      HF_HOME: /flm-cache/hf
+      XDG_CACHE_HOME: /flm-cache/xdg
+      LD_LIBRARY_PATH: /opt/fastflowlm/lib:/usr/lib/x86_64-linux-gnu
+    volumes:
+      - ./flm-cache:/flm-cache
+      # Bind-mount host XRT libraries directly so flm's absolute dlopen matches the host amdxdna driver.
+      # Override XRT_VER to match your host's /usr/lib/x86_64-linux-gnu/libxrt_core.so.<XRT_VER>.
+      - /usr/lib/x86_64-linux-gnu/libxrt++.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt++.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt++.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt++.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_core.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_core.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_core.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_core.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_hip.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_hip.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxrt_hip.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxrt_hip.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/libxdp_core.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxdp_core.so.2:ro
+      - /usr/lib/x86_64-linux-gnu/libxdp_core.so.${XRT_VER:-2.25.00}:/usr/lib/x86_64-linux-gnu/libxdp_core.so.${XRT_VER:-2.25.00}:ro
+      - /usr/lib/x86_64-linux-gnu/xrt:/usr/lib/x86_64-linux-gnu/xrt:ro
+    ports:
+      - "127.0.0.1:52625:52625"
+    command:
+      - "serve"
+      - "--decision"
+      - "${FLM_DECISION_MODEL:-d1:2b}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "52625"
+      - "--pmode"
+      - "${FLM_PMODE:-performance}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:52625/v1/systemone/models || exit 1"]
+      interval: 5s
+      timeout: 5s
+      start_period: 3s
+      retries: 30
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    image: qwen4-hx370-npu-gateway:latest
+    container_name: qwen4-npu-gateway
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      flm:
+        condition: service_started
+    command:
+      - "--listen-host"
+      - "127.0.0.1"
+      - "--listen-port"
+      - "8081"
+      - "--llm-host"
+      - "127.0.0.1"
+      - "--llm-port"
+      - "${LLM_PORT:-8080}"
+      - "--llm-timeout-ms"
+      - "${LLM_TIMEOUT_MS:-1800000}"
+      - "--npu-host"
+      - "127.0.0.1"
+      - "--npu-port"
+      - "52625"
+      - "--npu-timeout-ms"
+      - "${NPU_TIMEOUT_MS:-10000}"
+      - "--prune-threshold"
+      - "${PRUNE_THRESHOLD:-0.15}"
+      - "--rel-peak-topk"
+      - "${REL_PEAK_TOPK:-2}"
+      - "--rel-peak-ratio"
+      - "${REL_PEAK_RATIO:-1.65}"
+      - "--rubric"
+      - "${PRUNE_RUBRIC:-en}"
+      - "--enable-prune"
+      - "1"
+      - "--enable-route"
+      - "0"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8081/gateway/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10

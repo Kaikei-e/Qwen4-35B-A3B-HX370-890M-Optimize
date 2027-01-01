@@ -61,6 +61,40 @@ Limits of this comparison:
 - **Neither "before" is stock `llama.cpp`.** Both already include MTP speculative decoding, `jp-guard`, and earlier patches.
 - **Tool calls are left out** because the two sessions generated different numbers of tokens (`48` vs `85`).
 
+## 4. Optional XDNA 2 NPU Hybrid (`d1:2b` / `d1:3b`) & UMA Contention
+
+Measured on the same Ryzen AI 9 HX 370 host with the opt-in [`npu/`](npu-hybrid.md) stack (`ROCm/FastFlowLM v1.0.18` on `/dev/accel/accel0` + `npu/gateway/` C++17 proxy on `:8081` forwarding to `v30` `qwen4` on `:8080`).
+
+> **Scope & Provenance Note:** These results apply only to agent turns with long, noisy `role: "tool"` outputs and were measured on local synthetic agent suites (50-case pruning, 10-case zero-keyword adversarial `adv10`, 18-case stratified ABBA E2E, and 5-turn KV prefix reuse), not an external benchmark such as SWE-bench. These suites are not included in this repository. `d1:2b`/`d1:3b` weights are governed by **LFM Open License v1.0** (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#5-opt-in-xdna-2-npu-runtime--decision-models-not-bundled)).
+
+### 4.1 Tool-Output Pruning Recall & 18-Case Stratified ABBA E2E (Cold NPU, `fail_open_errors=0`)
+
+| Setup | Co-Resident RAM (`MemAvail`) | 50-Case Drops (`fk=1` / `fk=0`) | 50-Case Noise Cut (`JP` / `Ctrl`) | `adv10` Drops (`JP 5`) | NPU Median (`tok/s`) | 18-Case ABBA E2E (`raw → pruned`, len ratio, `ans_recall`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `d1:2b` v1 (`th=0.20`, pre-template-seg) | `2.00 GiB` | `5/50` FAIL | `62.3%` (`ja 43.2%`) | — | `940 ms` (`7,048`) | `1.502×` (`288.95s → 192.42s`, `0.928×`, `0.843 → 0.759`) |
+| **`d1:2b` v2.1 (`th=0.15, rp=2/1.65`)** *(Default)* | **`2.00 GiB`** (`16.72 GiB`) | **`1/50` / `1/50`** (`0/17` JP) | **`69.0%`** (`ja 69.1%`, `ctrl 34.5%`) | `1/10` (`ja 0/5`) | **`1,152 ms` (`6,091`)** | **`1.584×`** (`284.31s → 179.52s`, `1.031×`, `0.833 → 0.778`*) |
+| **`d1:3b` v2 (`th=0.25`)** *(High-Recall)* | `2.92 GiB` (`16.85 GiB`) | **`0/50`** (`th=0.15 fk=0: 0/50`) | `58.1%` (`ja 60.7%`, `ctrl 20.8%`) | `1/10` (`th=0.15: 0/10`) | `2,744 ms` (`2,545`) | **`1.334×`** (`285.06s → 213.63s`, `1.032×`, `0.857 → 0.806`*) |
+
+*\*Notes: Excluding the single dropped case on `d1:2b` v2.1 (`1.0 → 0.0`), the remaining 17 cases matched `0.824 → 0.824`. On `d1:3b` v2, zero required spans were dropped; the `ans_recall` delta came from two `max_tokens=200` truncation boundary shifts. Worst-case `d1:3b` latency was `6,540 ms` at `16,274` input tokens, covered safely by `--npu-timeout-ms 10000`.*
+
+### 4.2 5-Turn KV Prefix Preservation (`10K` System + 4 Tool Turns, Cold NPU Included)
+
+| Strategy | Min Prefix Reuse (`T2–T5`) | Total Prompt Tokens Computed | Cold NPU Time | Total Wall Time | vs `raw_append` |
+|---|---:|---:|---:|---:|---:|
+| `raw_append` (`v30` direct) | `1.0021` | `26,613` | `0.0 ms` | `57.77 s` | Baseline |
+| **`pre_prefill_prune` (`npu/gateway/` + `d1:2b`)** | **`1.0035`** | **`9,374` (`-64.8%`)** | `4,390.8 ms` | **`30.94 s`** | **`-46.4%` (`1.867×`)** |
+| `post_hoc_compact` *(control)* | `0.4367` *(broken)* | `34,872` | `0.0 ms` | `73.21 s` | `+26.7%` slower |
+| `proxy_reprune_trap` *(uncached control)* | `0.8769` *(broken)* | `28,116` | `3,551.8 ms` | `62.36 s` | `+7.9%` slower |
+
+### 4.3 DDR5-5600 UMA Bandwidth Contention (`n=5`, `d1:2b` × `Qwen4-35B-A3B`, `0` Errors)
+
+| Case | `npu_idle` Median | `npu_sequential` (`NPU → iGPU`) | `npu_concurrent` (`NPU // iGPU`) | Verdict |
+|---|---:|---:|---:|---|
+| `agent_10k_cold` (`pp_tps` / `tok/s`) | `605.4` / `27.30` | `606.2` / `28.36` (`no diff`) | **`393.3 (-35.0%)` / `14.40 (-47.3%)`** | Sequential clean / Concurrent collapses |
+| `jp_thinkoff` (`tok/s` / `cyc/s`) | `28.66` / `12.25` | `28.67` / `12.26` (`no diff`) | **`15.49 (-46.0%)` / `6.62 (-45.9%)`** | Sequential clean / Concurrent collapses |
+| `code_thinkoff` (`tok/s` / `cyc/s`) | `33.83` / `13.27` | `34.18` / `13.41` (`no diff`) | **`18.18 (-46.3%)` / `7.13 (-46.3%)`** | Sequential clean / Concurrent collapses |
+| NPU `d1:2b` latency | — | `831.7 ms [830.4, 858.0]` | `877.8 ms (+5.5%)` | XDNA 2 wins UMA arbitration |
+
 ## Reproducing Benchmarks with Public Corpora
 
 ```bash

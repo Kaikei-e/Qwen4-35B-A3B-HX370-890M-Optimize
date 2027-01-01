@@ -1,6 +1,8 @@
 # Model weights, binary vocab tables, perplexity logit dumps, and local corpora
 *.gguf
 *.bin
+*.q4nx
+*.deb
 *.kld
 *.log
 *.db
@@ -13,6 +15,10 @@ src/
 build/
 shader-cache/
 cache-disk/
+flm-cache/
+npu/flm-cache/
+npu/gateway/npu_hybrid_gateway
+npu/gateway/test_gateway
 models/
 corpora/
 out/

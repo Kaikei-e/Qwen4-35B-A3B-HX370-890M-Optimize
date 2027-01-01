@@ -1,8 +1,8 @@
 # Third-Party Notices and Attribution
 
-This project stands on the shoulders of the `llama.cpp`, `Qwen`, `Unsloth`, and `SkillBridge` open-source communities. We aim to credit every upstream contributor accurately and distinguish clearly between upstream/community code and original work in this repository.
+This project stands on the shoulders of the `llama.cpp`, `Qwen`, `Unsloth`, `SkillBridge`, `ROCm/FastFlowLM`, and `Liquid AI` communities. We aim to credit every upstream contributor accurately and distinguish clearly between upstream/community code and original work in this repository.
 
-**Clean-Room Distribution:** This repository redistributes **only** MIT-licensed patches, Docker build recipes, table generator scripts, benchmark harnesses, and documentation. **No model weights, importance matrices (`imatrix`), prebuilt vocabulary `.bin` tables, unmerged upstream PR diffs, prebuilt binaries, or third-party corpora are redistributed in this repository.**
+**Clean-Room Distribution:** This repository redistributes **only** MIT-licensed patches, original C++17 proxy source code (`npu/gateway/`), Docker build recipes, table generator scripts, benchmark harnesses, and documentation. **No model weights, importance matrices (`imatrix`), prebuilt vocabulary `.bin` tables, `.deb` packages, unmerged upstream PR diffs, prebuilt binaries, or third-party corpora are redistributed in this repository.**
 
 ---
 
@@ -77,7 +77,54 @@ To respect upstream authors and avoid redistributing unmerged work-in-progress d
 
 ---
 
-## 5. Optional External Word Lists & Evaluation Corpora (Not Bundled)
+## 5. Opt-In XDNA 2 NPU Runtime & Decision Models (Not Bundled)
+
+The optional [`npu/`](docs/npu-hybrid.md) sidecar is completely separate from the core `docker/` stack. No binaries, `.deb` packages, XRT libraries, or model weights are bundled in this repository.
+
+### `ROCm/FastFlowLM` (`v1.0.18`, MIT License)
+- **Repository**: https://github.com/ROCm/FastFlowLM
+- **Build-Time Fetch Only**: `npu/Dockerfile.flm` downloads the official `fastflowlm_1.0.18_ubuntu26.04_amd64.deb` release directly from GitHub Releases and verifies its SHA-256 digest (`1e48b3e9afeb669571da2a1d2848b0b7a7165bdd5dbd8e8253b57cd2c4ad3559`). FastFlowLM's third-party component notices are distributed inside its upstream repository (`THIRD_PARTY_NOTICES.txt`).
+
+#### Verbatim MIT License Notice (`ROCm/FastFlowLM`)
+```text
+MIT License
+
+Copyright (c) 2026 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Host AMD XDNA / XRT Driver & Libraries (Host-Supplied, Not Bundled)
+- `npu/compose.npu.yaml` bind-mounts the user's host-installed `libxrt-npu2` libraries read-only so `flm` matches the host `amdxdna` Linux kernel driver (`amd/xdna-driver`, `Xilinx/XRT`).
+
+### Liquid AI `d1` Decision Models — **LFM Open License v1.0** (Not Bundled, Commercial Threshold Applies)
+- **`LiquidAI/d1-2B`** (converted as **`FastFlowLM/D1-2B-NPU2`**) — **LFM Open License v1.0 (`lfm1.0`)**
+  - Upstream: https://huggingface.co/LiquidAI/d1-2B
+  - NPU2 conversion: https://huggingface.co/FastFlowLM/D1-2B-NPU2 (License text: https://huggingface.co/FastFlowLM/D1-2B-NPU2/blob/main/LICENSE)
+- **`LiquidAI/d1-3B`** (converted as **`FastFlowLM/D1-3B-NPU2`**) — **LFM Open License v1.0 (`lfm1.0`)**
+  - Upstream: https://huggingface.co/LiquidAI/d1-3B
+  - NPU2 conversion: https://huggingface.co/FastFlowLM/D1-3B-NPU2 (License text: https://huggingface.co/FastFlowLM/D1-3B-NPU2/blob/main/LICENSE)
+- **Important License Distinction:** Unlike the MIT / Apache-2.0 components in this repository, **LFM Open License v1.0** (Licensor: Liquid AI, Inc.) permits free use for research, non-commercial use, Qualified Non-Profit Organizations (for non-commercial or research purposes), and commercial entities whose annual revenue is **below $10,000,000 USD**. Commercial entities at or above the **$10,000,000 USD** annual revenue threshold must obtain a separate commercial license from Liquid AI, Inc. This repository's MIT-licensed C++17 gateway (`npu/gateway/`) only calls the HTTP `/v1/systemone` interface and bundles no model weights; users are responsible for reviewing and complying with `LICENSE` before downloading or deploying `d1:2b` or `d1:3b`.
+
+---
+
+## 6. Optional External Word Lists & Evaluation Corpora (Not Bundled)
 
 - **Optional `--en-freq` word lists for `tools/gen_jp_guard_rules.py`**:
   - `google-10000-english` derives from the Google Web 1T 5-gram corpus (LDC); verify LDC license restrictions before commercial use.

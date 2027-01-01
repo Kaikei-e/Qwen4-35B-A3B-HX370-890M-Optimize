@@ -17,7 +17,8 @@
 - **遅くなった点**：品質を優先して、旧構成 `v29-turbo` より大きいモデルに替えました。そのため `v29-turbo` 比では、10K プロンプトの読み込みは `31%` 速い一方、コード生成は `9〜12%` 遅くなっています。
 - **品質**：81,920 トークンの perplexity 評価で、日本語・英語・コードのいずれも基準内でした（公式モデル比 `-6.31%` / `+0.65%` / `+0.51%`、低いほど良い）。
 - **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。`v30` の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
-- **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) に記載しています。
+- **オプション（XDNA 2 NPU ハイブリッド）**：長いツール出力を伴うエージェント処理向けに、`ROCm/FastFlowLM`（MIT）+ `LiquidAI d1:2b / d1:3b`（**LFM Open License v1.0・年商 $10M 未満無償商用**）でプリフィル前にツール出力を剪定する C++17 プロキシ（`npu/`、既定 OFF・非可逆圧縮）を追加しています。詳細は [docs/npu-hybrid.md](docs/npu-hybrid.md) を参照してください。
+- **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）、AMD ROCm FastFlowLM、Liquid AI の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) と [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています。
 
 </details>
 
@@ -147,23 +148,27 @@ JP_GUARD=1 GGML_VK_ACTIVE_ROWS_FILE=/config/active_rows_v1.bin docker compose up
 
 ## Optional features
 
-All three are off by default. The two row tables require a single slot (`-np 1`, the default).
+All optional features are off by default. The two row tables require a single slot (`-np 1`, the default).
 
 | Feature | Use it for | Changes output? | Requires |
 |---|---|:---:|---|
 | `DraftShort` | Faster decoding in any language | No | Draft table |
 | `jp-guard` | Keeping stray Chinese, English, and other scripts out of Japanese text | Yes | Rules file |
 | `ActiveRows` | Faster decoding of Japanese requests | Yes | Row table and `JP_GUARD=1` |
+| [`npu/` Hybrid Gateway](docs/npu-hybrid.md) | Pre-prefill tool-output pruning on AMD XDNA 2 NPU (`1.584×` 18-case synthetic E2E, `1.867×` 5-turn KV with `d1:2b`) | Yes *(lossy tool pruning)* | XDNA 2 NPU, host XRT, separate `npu/compose.npu.yaml` (**`d1` weights: LFM Open License v1.0**) |
 
 `jp-guard` is meant for single-user Japanese use. It is not a content filter or a safety mechanism, and it can suppress rare loanwords or foreign names. Send `"jp_guard": false` to turn it off for one request. See [docs/jp-guard.md](docs/jp-guard.md) for its exact scope.
 
+The optional [`npu/`](docs/npu-hybrid.md) sidecar runs `ROCm/FastFlowLM` (MIT) and Liquid AI's `d1:2b`/`d1:3b` models (**LFM Open License v1.0**: free for research, non-commercial use, and entities under **$10M USD** annual revenue; not bundled) **sequentially** before `:8080` prefill. Because pruning is lossy (`1/50` drops on `d1:2b`, `0/50` on `d1:3b`), do not enable it blindly on safety-critical, legal, medical, security-audit, or exact-diff workflows; bypass per request with `X-NPU-Prune: 0` or connect directly to `:8080`. See [docs/npu-hybrid.md](docs/npu-hybrid.md) for setup, UMA contention measurements, and limits.
+
 ## Security warnings
 
-1. **No Authentication or TLS:** `llama-server` binds `0.0.0.0:8080` inside the container with **no built-in auth or TLS**. Keep the host mapping restricted to `127.0.0.1:8080:8080` unless placed behind an authenticated TLS reverse proxy.
-2. **Least-Privilege GPU Access:** Pass only `--device /dev/dri` (never `--privileged`).
+1. **No Authentication or TLS:** `llama-server` (`:8080`), and the optional `flm` (`:52625`) and `npu-hybrid-gateway` (`:8081`) sidecars, have **no built-in auth or TLS**. Keep all host mappings restricted to `127.0.0.1` unless placed behind an authenticated TLS reverse proxy.
+2. **Least-Privilege Device Access:** Pass only `--device /dev/dri` for iGPU (and `/dev/accel/accel0` + `IPC_LOCK` + `memlock=-1` if opting into `npu/`); never use `--privileged`.
 3. **Shell Execution (`benchmarks/abba_bench.py`):** `--cmd-a` and `--cmd-b` invoke `subprocess.check_call(..., shell=True)` — pass only trusted local commands.
 
 ## License & attribution
 
 - Repository code, patches, scripts, and documentation: **[MIT License](LICENSE)** (`Copyright (c) 2026 Kaikei-e`).
 - Upstream engines, cherry-picked PRs, models, and external dataset notices: **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
+- Optional NPU sidecar (`npu/`): Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).

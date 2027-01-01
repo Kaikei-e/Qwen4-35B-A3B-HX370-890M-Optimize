@@ -1,0 +1,21 @@
+# Multi-stage source build for the zero-dependency C++17 NPU Hybrid Gateway.
+ARG BASE_IMAGE=ubuntu:26.04
+FROM ${BASE_IMAGE} AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      g++ make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY gateway/ /src/
+RUN make clean all test
+
+FROM ${BASE_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/npu_hybrid_gateway /usr/local/bin/npu_hybrid_gateway
+RUN chmod +x /usr/local/bin/npu_hybrid_gateway
+
+ENTRYPOINT ["/usr/local/bin/npu_hybrid_gateway"]
