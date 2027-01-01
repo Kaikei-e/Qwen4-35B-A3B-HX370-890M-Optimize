@@ -2,7 +2,7 @@
 
 This project stands on the shoulders of the `llama.cpp`, `Qwen`, `Unsloth`, `SkillBridge`, `ROCm/FastFlowLM`, and `Liquid AI` communities. We aim to credit every upstream contributor accurately and distinguish clearly between upstream/community code and original work in this repository.
 
-**Clean-Room Distribution:** This repository redistributes **only** MIT-licensed patches, original C++17 proxy source code (`npu/gateway/`), Docker build recipes, table generator scripts, benchmark harnesses, and documentation. **No model weights, importance matrices (`imatrix`), prebuilt vocabulary `.bin` tables, `.deb` packages, unmerged upstream PR diffs, prebuilt binaries, or third-party corpora are redistributed in this repository.**
+**Source-Only Distribution:** This repository redistributes **only** MIT-licensed patches, original C++17 proxy source code (`npu/gateway/`), Docker build recipes, table generator scripts, benchmark harnesses, and documentation. **No model weights, importance matrices (`imatrix`), prebuilt vocabulary `.bin` tables, `.deb` packages, unmerged upstream PR diffs, prebuilt binaries, or third-party corpora are redistributed in this repository.**
 
 ---
 
@@ -109,6 +109,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+### Provenance of `npu/gateway/`
+- The gateway is an independent implementation, not a clean-room one: FastFlowLM's MIT-licensed source was read to confirm the HTTP field names and limits of `/v1/systemone`. No FastFlowLM code, comments, or prompts are copied.
+- `sha256.hpp` is implemented from NIST FIPS 180-4. An earlier revision (commit `1c369c1`) closely resembled Brad Conte's public-domain [`crypto-algorithms`](https://github.com/B-Con/crypto-algorithms) in its buffering and padding; that code has been replaced.
 
 ### Host AMD XDNA / XRT Driver & Libraries (Host-Supplied, Not Bundled)
 - `npu/compose.npu.yaml` bind-mounts the user's host-installed `libxrt-npu2` libraries read-only so `flm` matches the host `amdxdna` Linux kernel driver (`amd/xdna-driver`, `Xilinx/XRT`).

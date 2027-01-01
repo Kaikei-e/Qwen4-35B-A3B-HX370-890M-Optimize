@@ -27,6 +27,12 @@ TURN = [
     ("Short prompt, 256 tokens out", [("Japanese, thinking off", 11.754, 9.305), ("Japanese, thinking on", 13.441, 11.920),
                                       ("Code, thinking off", 9.544, 8.055)]),
 ]
+# Median wall seconds, v0 vs v31, from docs/benchmarks.md, section 4.4: (label, v0, v31[, note shown instead of the change])
+V0_V31 = [
+    ("5-turn agent session", [("10K prompt + 4 long tool outputs", 99.29, 50.84)]),
+    ("Short prompt, 256 tokens out", [("Japanese, thinking off", 13.39, 9.80), ("Japanese, thinking on", 11.62, 11.52, "no clear change"),
+                                      ("Code, thinking off", 9.47, 8.18), ("Code, thinking on", 11.47, 8.90)]),
+]
 VOCAB, DRAFT = 248320, 65536
 
 
@@ -72,22 +78,33 @@ def speed(c):
     return svg(y - 24, "Change in median throughput, v29-turbo to v30", b, c)
 
 
-def turn(c):
-    b = [text(16, 32, "Turns finish sooner on the same model", c["ink"], 18, 700),
-         rect(16, 45, 12, 12, c["line"], r=2), text(34, 56, "Before", c["sec"]),
-         rect(100, 45, 12, 12, c["blue"], r=2), text(118, 56, "After", c["sec"]),
+def before_after(c, heading, old_name, new_name, groups, k, title):
+    b = [text(16, 32, heading, c["ink"], 18, 700),
+         rect(16, 45, 12, 12, c["line"], r=2), text(34, 56, old_name, c["sec"]),
+         rect(100, 45, 12, 12, c["blue"], r=2), text(118, 56, new_name, c["sec"]),
          text(464, 56, "seconds, lower is better", c["sec"], anchor="end")]
-    k, y = 13.6, 92
-    for group, rows in TURN:
+    y = 92
+    for group, rows in groups:
         b.append(text(16, y, group, c["ink"], 16, 700))
         y += 26
-        for name, old, new in rows:
-            b += [text(16, y, name, c["ink"]), text(464, y, f"−{(1 - new / old) * 100:.0f}%", c["ink"], 16, 700, "end"),
+        for name, old, new, *note in rows:
+            change = note[0] if note else f"−{(1 - new / old) * 100:.0f}%"
+            b += [text(16, y, name, c["ink"]), text(464, y, change, c["ink"], 16, 700, "end"),
                   rect(16, y + 8, old * k, 14, c["line"], r=2), text(16 + old * k + 8, y + 20, f"{old:.1f}", c["sec"]),
                   rect(16, y + 24, new * k, 14, c["blue"], r=2), text(16 + new * k + 8, y + 37, f"{new:.1f}", c["ink"], 15, 700)]
             y += 62
         y += 8
-    return svg(y - 16, "Time per turn before and after the optimizations, same model weights", b, c)
+    return svg(y - 16, title, b, c)
+
+
+def turn(c):
+    return before_after(c, "Turns finish sooner on the same model", "Before", "After", TURN, 13.6,
+                        "Time per turn before and after the optimizations, same model weights")
+
+
+def v0_v31(c):
+    return before_after(c, "From v0 to v31, everything on", "v0", "v31 (with NPU)", V0_V31, 3.9,
+                        "Time per task, v0 compared with v31 with every option and the NPU on")
 
 
 def pipeline(c):
@@ -125,5 +142,5 @@ def draftshort(c):
 
 if __name__ == "__main__":
     for theme, colors in THEMES.items():
-        for fig in (turn, speed, pipeline, draftshort):
-            (OUT / f"{fig.__name__}-{theme}.svg").write_text(fig(colors), encoding="utf-8")
+        for fig in (turn, v0_v31, speed, pipeline, draftshort):
+            (OUT / f"{fig.__name__.replace("_", "-")}-{theme}.svg").write_text(fig(colors), encoding="utf-8")

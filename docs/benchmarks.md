@@ -79,7 +79,7 @@ Measured on the same Ryzen AI 9 HX 370 host with the opt-in [`npu/`](npu-hybrid.
 
 ### 4.2 5-Turn KV Prefix Preservation (`10K` System + 4 Tool Turns, Cold NPU Included)
 
-| Strategy | Min Prefix Reuse (`T2–T5`) | Total Prompt Tokens Computed | Cold NPU Time | Total Wall Time | vs `raw_append` |
+| Strategy | Min Prefix Reuse (`T2–T5`) | Prompt Tokens Computed (`T2–T5`) | Cold NPU Time | Wall Time (`T2–T5`) | vs `raw_append` |
 |---|---:|---:|---:|---:|---:|
 | `raw_append` (`v30` direct) | `1.0021` | `26,613` | `0.0 ms` | `57.77 s` | Baseline |
 | **`pre_prefill_prune` (`npu/gateway/` + `d1:2b`)** | **`1.0035`** | **`9,374` (`-64.8%`)** | `4,390.8 ms` | **`30.94 s`** | **`-46.4%` (`1.867×`)** |
@@ -94,6 +94,31 @@ Measured on the same Ryzen AI 9 HX 370 host with the opt-in [`npu/`](npu-hybrid.
 | `jp_thinkoff` (`tok/s` / `cyc/s`) | `28.66` / `12.25` | `28.67` / `12.26` (`no diff`) | **`15.49 (-46.0%)` / `6.62 (-45.9%)`** | Sequential clean / Concurrent collapses |
 | `code_thinkoff` (`tok/s` / `cyc/s`) | `33.83` / `13.27` | `34.18` / `13.41` (`no diff`) | **`18.18 (-46.3%)` / `7.13 (-46.3%)`** | Sequential clean / Concurrent collapses |
 | NPU `d1:2b` latency | — | `831.7 ms [830.4, 858.0]` | `877.8 ms (+5.5%)` | XDNA 2 wins UMA arbitration |
+
+### 4.4 v0 vs v31 (Everything On)
+
+Measured on 2027-01-01, `n=5` per side after a discarded warm-up. Values are median `[min, max]` client wall time in seconds, at `temperature=0`.
+
+- **`v0`**: unmodified `llama.cpp` release `b13759`, official `UD-Q4_K_M` weights, built-in MTP (`n_max=2`), `-ub 1024`, `-t 4`. No patches, `jp-guard`, `ActiveRows`, `DraftShort`, or NPU.
+- **`v31`**: `v30` (`ja-clean-Q4_K_M`, BF16, `jp-guard`, `ActiveRows`, `DraftShort`) plus NPU pruning with `d1:2b` (`th=0.15, rp=2/1.65`).
+
+| Case | `v0` | `v31` | Change |
+|---|---:|---:|---:|
+| **5-turn agent session** (10K prompt + 4 tool outputs, 64 tokens out per turn) | `99.29 [98.93, 99.83]` | **`50.84 [50.64, 51.87]`** | **`-48.8%`** (`1.95×`) |
+| Turn 1 of that session only (10K cold, no tool output) | `24.84 [24.65, 25.10]` | `19.09 [18.97, 19.20]` | `-23.1%` |
+| Japanese, thinking off, 256 tokens out | `13.39 [12.78, 13.49]` | `9.80 [9.06, 10.14]` | `-26.8%` |
+| Japanese, thinking on, 256 tokens out | `11.62 [11.59, 11.77]` | `11.52 [11.15, 11.66]` | `no diff` (ranges overlap) |
+| Code, thinking off, 256 tokens out | `9.47 [8.88, 9.50]` | `8.18 [8.15, 8.90]` | `-13.6%` (ranges touch) |
+| Code, thinking on, 256 tokens out | `11.47 [10.88, 11.55]` | `8.90 [8.38, 8.93]` | `-22.4%` |
+
+The session total for `v31` includes `4.48 s` of NPU time. Pruning cut the prompt tokens computed from `36,791` to `20,209`, with no NPU fallbacks in 20 calls.
+
+Limits of this comparison:
+
+- **The weights differ** (official vs `ja-clean`), so the generated text differs too. Output token counts are identical.
+- **All `v31` runs came before all `v0` runs**, in one hour on the same machine, not interleaved as ABBA.
+- **The first short-prompt run on each side reused a cached prompt**, which accounts for the lowest value in most ranges.
+- **Answer quality was not scored here.** See section 4.1 for what pruning costs in recall.
 
 ## Reproducing Benchmarks with Public Corpora
 

@@ -4,10 +4,11 @@
 
 - **Faster turns on the same model:** 12–18% less time with a 10K-token context, and 11–21% less with a short prompt.
 - **Quality checked:** perplexity stays within the set limits for Japanese, English, and code.
+- **Everything on, with the NPU:** a synthetic 5-turn agent session with long tool outputs took 50.8 s instead of 99.3 s on the unmodified starting point (`v0`). NPU pruning shortens tool outputs before the model reads them, so details can be lost. See [the comparison](#from-v0-to-v31-with-everything-on).
 - **The cost:** the adopted model is larger than the one in the previous build (`v29-turbo`), so code generation is 9–12% slower than that build.
 
 > [!NOTE]
-> This repository contains patches, scripts, and configuration only: no model weights, generated tables, binaries, or corpora.
+> This repository contains patches, source code, scripts, and configuration only: no model weights, generated tables, binaries, or corpora.
 
 <details>
 <summary><b>日本語サマリー</b></summary>
@@ -17,7 +18,7 @@
 - **遅くなった点**：品質を優先して、旧構成 `v29-turbo` より大きいモデルに替えました。そのため `v29-turbo` 比では、10K プロンプトの読み込みは `31%` 速い一方、コード生成は `9〜12%` 遅くなっています。
 - **品質**：81,920 トークンの perplexity 評価で、日本語・英語・コードのいずれも基準内でした（公式モデル比 `-6.31%` / `+0.65%` / `+0.51%`、低いほど良い）。
 - **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。`v30` の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
-- **オプション（XDNA 2 NPU ハイブリッド）**：長いツール出力を伴うエージェント処理向けに、`ROCm/FastFlowLM`（MIT）+ `LiquidAI d1:2b / d1:3b`（**LFM Open License v1.0・年商 $10M 未満無償商用**）でプリフィル前にツール出力を剪定する C++17 プロキシ（`npu/`、既定 OFF・非可逆圧縮）を追加しています。詳細は [docs/npu-hybrid.md](docs/npu-hybrid.md) を参照してください。
+- **オプション（XDNA 2 NPU ハイブリッド）**：長いツール出力を伴うエージェント処理向けに、`ROCm/FastFlowLM`（MIT）+ `LiquidAI d1:2b / d1:3b`（**LFM Open License v1.0・年商 $10M 未満無償商用**）でプリフィル前にツール出力を剪定する C++17 プロキシ（`npu/`、既定 OFF・非可逆圧縮）を追加しています。全オプションを有効にした `v31` では、合成データによる 5 ターンのエージェント処理が、無改造の初期構成 `v0` の `99.3 秒` から `50.8 秒`（`-49%`）になりました。詳細は [docs/npu-hybrid.md](docs/npu-hybrid.md) を参照してください。
 - **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）、AMD ROCm FastFlowLM、Liquid AI の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) と [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています。
 
 </details>
@@ -40,6 +41,25 @@ With `--cache-disk`, restoring a 10K-token context after a container restart tak
 > [!IMPORTANT]
 > - **Changing the model gave some speed back.** `v30` also moved from the smaller `v29-turbo` weights to `ja-clean` for quality. Overall, `v30` still reads a 10K prompt 31% faster than `v29-turbo`, but writes code 9–12% slower. See the [full comparison](docs/benchmarks.md#2-final-head-to-head-abba-n5-perf_logger-off).
 > - **The default Quickstart is not the measured setup.** `v30` was measured with `jp-guard`, `ActiveRows`, and `DraftShort` enabled. All three are off until you [generate their tables](#3-optional-generate-the-feature-tables).
+
+#### From v0 to v31, with everything on
+
+`v0` is the starting point: an unmodified `llama.cpp` release (`b13759`) with the official `UD-Q4_K_M` model and its built-in MTP. `v31` is `v30` with every option on, plus [NPU pruning](docs/npu-hybrid.md) with `d1:2b`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/v0-v31-dark.svg">
+    <img src="docs/images/v0-v31-light.svg" width="520" alt="Seconds per task, v0 and v31. 5-turn agent session: 99.3 to 50.8. Japanese, thinking off: 13.4 to 9.8. Japanese, thinking on: 11.6 to 11.5, no clear change. Code, thinking off: 9.5 to 8.2. Code, thinking on: 11.5 to 8.9.">
+  </picture>
+</p>
+
+Median of 5 runs each, with the same prompts and output lengths. The model weights differ, so this compares complete setups, not the engine alone.
+
+- **The NPU helps only the agent session**, where tool outputs are long and noisy. Short prompts skip it.
+- **Pruning can lose details.** In a separate 18-task test, answer recall fell from 0.833 to 0.778.
+- **The agent session is synthetic** and is not included in this repository.
+
+See [all the measurements](docs/benchmarks.md#44-v0-vs-v31-everything-on).
 
 ### Quality
 
@@ -159,7 +179,7 @@ All optional features are off by default. The two row tables require a single sl
 
 `jp-guard` is meant for single-user Japanese use. It is not a content filter or a safety mechanism, and it can suppress rare loanwords or foreign names. Send `"jp_guard": false` to turn it off for one request. See [docs/jp-guard.md](docs/jp-guard.md) for its exact scope.
 
-The optional [`npu/`](docs/npu-hybrid.md) sidecar runs `ROCm/FastFlowLM` (MIT) and Liquid AI's `d1:2b`/`d1:3b` models (**LFM Open License v1.0**: free for research, non-commercial use, and entities under **$10M USD** annual revenue; not bundled) **sequentially** before `:8080` prefill. Because pruning is lossy (`1/50` drops on `d1:2b`, `0/50` on `d1:3b`), do not enable it blindly on safety-critical, legal, medical, security-audit, or exact-diff workflows; bypass per request with `X-NPU-Prune: 0` or connect directly to `:8080`. See [docs/npu-hybrid.md](docs/npu-hybrid.md) for setup, UMA contention measurements, and limits.
+The optional [`npu/`](docs/npu-hybrid.md) sidecar runs `ROCm/FastFlowLM` (MIT) and Liquid AI's `d1:2b`/`d1:3b` models (**LFM Open License v1.0**: free for research, non-commercial use, and entities under **$10M USD** annual revenue; not bundled) **sequentially** before `:8080` prefill. Because pruning is lossy (required details were dropped in `1/50` cases with `d1:2b` and `0/50` with `d1:3b`, and in `1/10` adversarial cases with either at the recommended settings), do not enable it blindly on safety-critical, legal, medical, security-audit, or exact-diff workflows; bypass per request with `X-NPU-Prune: 0` or connect directly to `:8080`. See [docs/npu-hybrid.md](docs/npu-hybrid.md) for setup, UMA contention measurements, and limits.
 
 ## Security warnings
 

@@ -416,10 +416,13 @@ inline std::string format_span_tag(size_t one_based_id) {
 }
 
 // Build strict d1:3b POST /v1/systemone payload!
-// IMPORTANT (verified against FastFlowLM v1.0.18 d1_decision_model.cpp:378):
+// Interoperability note: the request and answer field names were checked against the FastFlowLM
+// v1.0.18 server source (MIT): src/common/AutoDecisionModel/d1_decision_model.cpp and
+// src/common/decision/d1_contract.cpp. No FastFlowLM code is copied here.
 //   - For d1:3b (tree == true), ONLY keys {"state", "questions", "media", "model"} are allowed!
 //   - NEVER include score_readout, abstain_below, or set_size (causes HTTP 422!).
-//   - Total questions in `questions` MUST be <= 16 (single NPU forward pass!).
+//   - Keep `questions` at 16 or fewer: the d1 model config sets d1_set_size = 16, and a larger
+//     set is split into more NPU passes.
 inline std::string build_systemone_payload(
     const std::vector<Span>& spans,
     const std::vector<size_t>& uncertain_indices,

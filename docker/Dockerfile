@@ -1,4 +1,4 @@
-# Multi-stage clean-room source build for Qwen4-35B-A3B (Vulkan RADV + Zen 5)
+# Multi-stage source build for Qwen4-35B-A3B (Vulkan RADV + Zen 5)
 # NOTE: ubuntu:26.04 provides GCC 15 + Mesa 26.2 (required for -march=znver5 and gfx1150 RADV fixes).
 # On ubuntu:24.04 (GCC 13), override CPU_ARCH=x86-64-v3 or install gcc-14.
 ARG BASE_IMAGE=ubuntu:26.04
