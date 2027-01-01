@@ -33,6 +33,9 @@ V0_V31 = [
     ("Short prompt, 256 tokens out", [("Japanese, thinking off", 13.39, 9.80), ("Japanese, thinking on", 11.62, 11.52, "no clear change"),
                                       ("Code, thinking off", 9.47, 8.18), ("Code, thinking on", 11.47, 8.90)]),
 ]
+# Total seconds for 12 agent tasks, 3 runs each, from docs/benchmarks.md, section 5.1: (label, seconds, highlighted)
+GATEWAY = [("No gateway", 1001.92, False), ("v31: NPU scoring", 727.24, False),
+           ("v32: NPU scoring", 716.18, False), ("v32: rules only (default)", 674.81, True)]
 VOCAB, DRAFT = 248320, 65536
 
 
@@ -107,6 +110,19 @@ def v0_v31(c):
                         "Time per task, v0 compared with v31 with every option and the NPU on")
 
 
+def gateway(c):
+    b = [text(16, 32, "Agent tasks finish sooner with rules alone", c["ink"], 18, 700),
+         text(16, 55, "Total seconds, 12 tasks × 3 runs, lower is better", c["sec"])]
+    y = 90
+    for name, seconds, highlighted in GATEWAY:
+        w = seconds * 0.38
+        b += [text(16, y, name, c["ink"], 15, 700 if highlighted else 400),
+              rect(16, y + 8, w, 14, c["blue"] if highlighted else c["line"], r=2),
+              text(16 + w + 8, y + 20, f"{seconds:,.0f}", c["ink"], 15, 700 if highlighted else 400)]
+        y += 48
+    return svg(y - 12, "Total time for 12 synthetic agent tasks with and without the gateway", b, c)
+
+
 def pipeline(c):
     b = [text(120, 32, "CPU", c["ink"], 18, 700, "middle"), text(360, 32, "GPU (Radeon 890M)", c["ink"], 18, 700, "middle")]
     for x, y, name, sub, patch in [
@@ -142,5 +158,5 @@ def draftshort(c):
 
 if __name__ == "__main__":
     for theme, colors in THEMES.items():
-        for fig in (turn, v0_v31, speed, pipeline, draftshort):
+        for fig in (turn, v0_v31, gateway, speed, pipeline, draftshort):
             (OUT / f"{fig.__name__.replace("_", "-")}-{theme}.svg").write_text(fig(colors), encoding="utf-8")

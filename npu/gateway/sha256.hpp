@@ -1,5 +1,5 @@
 // SHA-256 implemented from the algorithm description in NIST FIPS 180-4 — MIT License.
-// Used only to build cache keys. Section numbers below refer to FIPS 180-4.
+// Used only for cache keys and file names. Section numbers below refer to FIPS 180-4.
 #pragma once
 
 #include <algorithm>

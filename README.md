@@ -4,7 +4,7 @@
 
 - **Faster turns on the same model:** 12–18% less time with a 10K-token context, and 11–21% less with a short prompt.
 - **Quality checked:** perplexity stays within the set limits for Japanese, English, and code.
-- **Everything on, with the NPU:** a synthetic 5-turn agent session with long tool outputs took 50.8 s instead of 99.3 s on the unmodified starting point (`v0`). NPU pruning shortens tool outputs before the model reads them, so details can be lost. See [the comparison](#from-v0-to-v31-with-everything-on).
+- **Optional gateway for coding agents:** shortens long tool outputs before the model reads them. 12 synthetic agent tasks took 675 s instead of 1,002 s (`1.48×`), with no NPU needed. Shortening can hide details. See [the results](#agent-tasks-with-long-tool-outputs).
 - **The cost:** the adopted model is larger than the one in the previous build (`v29-turbo`), so code generation is 9–12% slower than that build.
 
 > [!NOTE]
@@ -18,7 +18,9 @@
 - **遅くなった点**：品質を優先して、旧構成 `v29-turbo` より大きいモデルに替えました。そのため `v29-turbo` 比では、10K プロンプトの読み込みは `31%` 速い一方、コード生成は `9〜12%` 遅くなっています。
 - **品質**：81,920 トークンの perplexity 評価で、日本語・英語・コードのいずれも基準内でした（公式モデル比 `-6.31%` / `+0.65%` / `+0.51%`、低いほど良い）。
 - **既定で OFF の機能**：`jp-guard`、`ActiveRows`、`DraftShort` は、手元でテーブルを生成してから有効にします。`v30` の速度は 3 つとも有効にした構成の値なので、Quickstart の既定構成とは一致しません。
-- **オプション（XDNA 2 NPU ハイブリッド）**：長いツール出力を伴うエージェント処理向けに、`ROCm/FastFlowLM`（MIT）+ `LiquidAI d1:2b / d1:3b`（**LFM Open License v1.0・年商 $10M 未満無償商用**）でプリフィル前にツール出力を剪定する C++17 プロキシ（`npu/`、既定 OFF・非可逆圧縮）を追加しています。全オプションを有効にした `v31` では、合成データによる 5 ターンのエージェント処理が、無改造の初期構成 `v0` の `99.3 秒` から `50.8 秒`（`-49%`）になりました。詳細は [docs/npu-hybrid.md](docs/npu-hybrid.md) を参照してください。
+- **オプション（ツール出力ゲートウェイ `npu/`）**：コーディングエージェントの長いツール出力を、モデルが読む前に短くする C++17 プロキシです。`v32` から規則だけで動くのが既定になり、NPU も追加モデルも要りません。合成した 12 種類のエージェント作業（各 3 回）の合計時間は `1,002 秒` から `675 秒`（`1.48 倍`、速くなったのは 6 作業で残りは 10% 未満の変化）、別途の Web 検索・ページ取得 8 作業（各 2 回）では `273.5 秒` から `209.9 秒`（`1.30 倍`・入力 `-59.5%`、全件合格）になりました。`v32.1` ではスキル定義・ツール仕様の無条件保護、`<untrusted_tool_result>` 外枠の保持、長大な 1 行出力の 1,800 字折り返しにも対応しています。
+- **ゲートウェイの注意点**：短縮によって細部が見えなくなることがあります。省いた全文は `~/.local/state/npu-gateway` に平文で 14 日間保存され、秘密情報を含む可能性があります。安全や法務に関わる作業では `X-NPU-Prune: 0` で無効にしてください。
+- **NPU（任意）**：`ROCm/FastFlowLM`（MIT）と `LiquidAI d1:2b / d1:3b`（**LFM Open License v1.0・年商 $10M 未満は無償**）を使い、ツール出力の採点や、思考の長引きの見張り（実験的）ができます。採点は規則だけの方式より遅かったため、既定から外しました。詳細は [docs/npu-hybrid.md](docs/npu-hybrid.md) を参照してください。
 - **先行成果**：`llama.cpp` コミュニティ、Qwen、Unsloth、SkillBridge Inc.（`satost112`）、AMD ROCm FastFlowLM、Liquid AI の成果を土台にしています。独自実装との切り分けは [docs/patches.md](docs/patches.md) と [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています。
 
 </details>
@@ -42,9 +44,27 @@ With `--cache-disk`, restoring a 10K-token context after a container restart tak
 > - **Changing the model gave some speed back.** `v30` also moved from the smaller `v29-turbo` weights to `ja-clean` for quality. Overall, `v30` still reads a 10K prompt 31% faster than `v29-turbo`, but writes code 9–12% slower. See the [full comparison](docs/benchmarks.md#2-final-head-to-head-abba-n5-perf_logger-off).
 > - **The default Quickstart is not the measured setup.** `v30` was measured with `jp-guard`, `ActiveRows`, and `DraftShort` enabled. All three are off until you [generate their tables](#3-optional-generate-the-feature-tables).
 
+#### Agent tasks with long tool outputs
+
+`v32` adds rules that shorten tool outputs in the optional [gateway](docs/npu-hybrid.md). They beat the NPU scoring used in `v31`, so they are now the default there.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/gateway-dark.svg">
+    <img src="docs/images/gateway-light.svg" width="520" alt="Total seconds for 12 tasks, 3 runs each. No gateway 1,002. v31 NPU scoring 727. v32 NPU scoring 716. v32 rules only, the default, 675.">
+  </picture>
+</p>
+
+- **Six of the 12 tasks got faster**, by 1.4 to 3.0 times. The other six changed by less than 10% either way.
+- **All 36 runs passed with rules**, the same as without the gateway. This is after [a scoring fix](docs/benchmarks.md#55-limits) applied to every mode.
+- **Holdout web & instruction-tool check (`v32.1`):** On a separate 10-task synthetic suite using `<untrusted_tool_result>` JSON wrappers, 13–15 KB single-line extracts, and 2 protected instruction/schema tools (`n=2`), all `20/20` runs passed (`1.30×` across the 8 pruned web tasks, `-59.5%` prompt tokens, `0` truncated saved lines, and `0` stubs on instruction tools).
+- **The tasks are synthetic** and are not included in this repository. Your own gains depend on how long and repetitive your tool outputs are.
+
+See [all the measurements and limits](docs/benchmarks.md#5-tool-output-gateway-v32).
+
 #### From v0 to v31, with everything on
 
-`v0` is the starting point: an unmodified `llama.cpp` release (`b13759`) with the official `UD-Q4_K_M` model and its built-in MTP. `v31` is `v30` with every option on, plus [NPU pruning](docs/npu-hybrid.md) with `d1:2b`.
+`v0` is the starting point: an unmodified `llama.cpp` release (`b13759`) with the official `UD-Q4_K_M` model and its built-in MTP. `v31` is `v30` with every option on, plus [NPU scoring of tool outputs](docs/npu-hybrid.md#scoring-tool-outputs-on-the-npu) with `d1:2b`.
 
 <p align="center">
   <picture>
@@ -175,20 +195,24 @@ All optional features are off by default. The two row tables require a single sl
 | `DraftShort` | Faster decoding in any language | No | Draft table |
 | `jp-guard` | Keeping stray Chinese, English, and other scripts out of Japanese text | Yes | Rules file |
 | `ActiveRows` | Faster decoding of Japanese requests | Yes | Row table and `JP_GUARD=1` |
-| [`npu/` Hybrid Gateway](docs/npu-hybrid.md) | Pre-prefill tool-output pruning on AMD XDNA 2 NPU (`1.584×` 18-case synthetic E2E, `1.867×` 5-turn KV with `d1:2b`) | Yes *(lossy tool pruning)* | XDNA 2 NPU, host XRT, separate `npu/compose.npu.yaml` (**`d1` weights: LFM Open License v1.0**) |
+| [Tool-output gateway](docs/npu-hybrid.md) | Coding agents with long tool outputs | Yes *(details can be hidden)* | `npu/compose.npu.yaml`; stores full outputs on disk |
+| [NPU scoring and reasoning watcher](docs/npu-hybrid.md#optional-use-the-npu) | Experiments on an XDNA 2 NPU | Yes | The gateway, an XDNA 2 NPU, host XRT (**`d1` weights: LFM Open License v1.0**) |
 
 `jp-guard` is meant for single-user Japanese use. It is not a content filter or a safety mechanism, and it can suppress rare loanwords or foreign names. Send `"jp_guard": false` to turn it off for one request. See [docs/jp-guard.md](docs/jp-guard.md) for its exact scope.
 
-The optional [`npu/`](docs/npu-hybrid.md) sidecar runs `ROCm/FastFlowLM` (MIT) and Liquid AI's `d1:2b`/`d1:3b` models (**LFM Open License v1.0**: free for research, non-commercial use, and entities under **$10M USD** annual revenue; not bundled) **sequentially** before `:8080` prefill. Because pruning is lossy (required details were dropped in `1/50` cases with `d1:2b` and `0/50` with `d1:3b`, and in `1/10` adversarial cases with either at the recommended settings), do not enable it blindly on safety-critical, legal, medical, security-audit, or exact-diff workflows; bypass per request with `X-NPU-Prune: 0` or connect directly to `:8080`. See [docs/npu-hybrid.md](docs/npu-hybrid.md) for setup, UMA contention measurements, and limits.
+The gateway's rules dropped no required detail in 50 test cases, but that does not rule out losses on your data. Do not use it for safety-critical, legal, medical, security-audit, or exact-diff work. Send `X-NPU-Prune: 0` to skip it for one request, or connect directly to `:8080`.
+
+The NPU features download Liquid AI's `d1:2b` or `d1:3b` model, which is **not** MIT or Apache-2.0. The **LFM Open License v1.0** is free for research, non-commercial use, and companies under **$10M USD** aggregate annual revenue (including 50%+ affiliated entities). Nothing is downloaded unless you start the `npu` profile.
 
 ## Security warnings
 
-1. **No Authentication or TLS:** `llama-server` (`:8080`), and the optional `flm` (`:52625`) and `npu-hybrid-gateway` (`:8081`) sidecars, have **no built-in auth or TLS**. Keep all host mappings restricted to `127.0.0.1` unless placed behind an authenticated TLS reverse proxy.
-2. **Least-Privilege Device Access:** Pass only `--device /dev/dri` for iGPU (and `/dev/accel/accel0` + `IPC_LOCK` + `memlock=-1` if opting into `npu/`); never use `--privileged`.
-3. **Shell Execution (`benchmarks/abba_bench.py`):** `--cmd-a` and `--cmd-b` invoke `subprocess.check_call(..., shell=True)` — pass only trusted local commands.
+1. **No Authentication or TLS:** `llama-server` (`:8080`), and the optional gateway (`:8081`) and `flm` (`:52625`), have **no built-in auth or TLS**. Keep all host mappings restricted to `127.0.0.1` unless placed behind an authenticated TLS reverse proxy.
+2. **Least-Privilege Device Access:** Pass only `--device /dev/dri` for iGPU (and `/dev/accel/accel0` + `IPC_LOCK` + `memlock=-1` for the NPU); never use `--privileged`.
+3. **Stored Tool Outputs:** The optional gateway keeps full tool outputs as plain text in `~/.local/state/npu-gateway` for 14 days, readable only by your user. They can contain secrets. See [Stored data](docs/npu-hybrid.md#stored-data).
+4. **Shell Execution (`benchmarks/abba_bench.py`):** `--cmd-a` and `--cmd-b` invoke `subprocess.check_call(..., shell=True)` — pass only trusted local commands.
 
 ## License & attribution
 
 - Repository code, patches, scripts, and documentation: **[MIT License](LICENSE)** (`Copyright (c) 2026 Kaikei-e`).
 - Upstream engines, cherry-picked PRs, models, and external dataset notices: **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**.
-- Optional NPU sidecar (`npu/`): Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).
+- Optional NPU features (`npu/`): Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).

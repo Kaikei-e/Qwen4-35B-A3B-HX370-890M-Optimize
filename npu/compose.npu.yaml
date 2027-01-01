@@ -1,6 +1,15 @@
-# Opt-in XDNA 2 NPU (FastFlowLM v1.0.18 d1:2b / d1:3b) + C++17 Hybrid Gateway (:8081 -> :8080)
+# Tool-output gateway (:8081 -> llama-server :8080), with an optional XDNA 2 NPU model server.
 #
-# LICENSE NOTICE (READ BEFORE USE):
+# Default: the gateway alone. Rules shorten long tool outputs; no NPU and no extra model are used.
+#   mkdir -p -m 700 "$HOME/.local/state/npu-gateway"
+#   GATEWAY_UID=$(id -u) GATEWAY_GID=$(id -g) docker compose -f npu/compose.npu.yaml up -d --build
+#
+# With the NPU (--profile npu): also starts FastFlowLM, which downloads a Liquid AI d1 model.
+#   WATCH_MODE=shadow  logs when the reasoning watcher would have stopped the model
+#   GATEWAY_ARM=C      scores tool outputs on the NPU, as in v31
+# See docs/npu-hybrid.md for the full commands.
+#
+# LICENSE NOTICE (READ BEFORE USING --profile npu):
 #   - This repository's gateway & recipes: MIT License.
 #   - ROCm/FastFlowLM v1.0.18 runtime: MIT License (fetched from GitHub Releases at build time).
 #   - LiquidAI d1:2b / d1:3b decision models (FastFlowLM/D1-2B-NPU2, D1-3B-NPU2):
@@ -9,29 +18,22 @@
 #     commercial license from Liquid AI, Inc. See THIRD_PARTY_NOTICES.md.
 #
 # SECURITY & SAFETY WARNINGS:
-#   - Neither flm (:52625) nor npu-hybrid-gateway (:8081) provides built-in auth or TLS.
+#   - Neither flm (:52625) nor the gateway (:8081) provides built-in auth or TLS.
 #     Keep both strictly bound to 127.0.0.1 unless placed behind an authenticated TLS proxy.
+#   - The gateway stores full tool outputs in STATE_DIR as plain text (owner-only, 14 days). They can
+#     contain secrets. TELEMETRY=1 and WATCH_MODE also log tool arguments and reasoning excerpts to
+#     JSONL files there, which are never deleted automatically.
+#   - Shortened outputs can hide details. Do not use on safety-critical, legal, medical,
+#     security-audit, or exact-diff verification tasks. Bypass per request with `X-NPU-Prune: 0`.
 #   - Least-privilege NPU access: pass only /dev/accel/accel0, RENDER_GID, IPC_LOCK, and
 #     memlock=-1 (never --privileged).
-#   - Pre-prefill pruning is LOSSY compression of tool outputs. Do not enable blindly on
-#     safety-critical, legal, medical, security-audit, or exact-diff verification tasks.
-#     Bypass per request with header `X-NPU-Prune: 0`, or connect directly to :8080.
-#   - UMA CONTENTION RULE: Never run concurrent NPU workloads while Qwen4 is decoding on
-#     the shared DDR5 iGPU (-46% decode collapse). Always run sequentially via this gateway.
-#
-# Usage (from repository root or npu/):
-#   RENDER_GID=$(getent group render | cut -d: -f3) \
-#   XRT_VER=$(basename "$(ls /usr/lib/x86_64-linux-gnu/libxrt_core.so.2.* | head -n1)" | sed 's/libxrt_core\.so\.//') \
-#     docker compose -f npu/compose.npu.yaml up -d --build
-#
-# High-recall mode (d1:3b):
-#   FLM_DECISION_MODEL=d1:3b PRUNE_THRESHOLD=0.25 REL_PEAK_TOPK=0 \
-#     docker compose -f npu/compose.npu.yaml up -d --force-recreate
+#   - Heavy NPU work while Qwen4 is decoding cuts decode speed by up to 46% (shared DDR5).
 
 name: qwen4-npu-hybrid
 
 services:
   flm:
+    profiles: ["npu"]
     build:
       context: .
       dockerfile: Dockerfile.flm
@@ -98,14 +100,17 @@ services:
     container_name: qwen4-npu-gateway
     restart: unless-stopped
     network_mode: host
-    depends_on:
-      flm:
-        condition: service_started
+    user: "${GATEWAY_UID:-1000}:${GATEWAY_GID:-1000}"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      # Same path inside and outside: the model is told this path and reads it with its own file tool.
+      - "${STATE_DIR:-${HOME}/.local/state/npu-gateway}:${STATE_DIR:-${HOME}/.local/state/npu-gateway}"
     command:
       - "--listen-host"
       - "127.0.0.1"
       - "--listen-port"
-      - "8081"
+      - "${GATEWAY_PORT:-8081}"
       - "--llm-host"
       - "127.0.0.1"
       - "--llm-port"
@@ -118,6 +123,25 @@ services:
       - "52625"
       - "--npu-timeout-ms"
       - "${NPU_TIMEOUT_MS:-10000}"
+      - "--state-dir"
+      - "${STATE_DIR:-${HOME}/.local/state/npu-gateway}"
+      - "--retention-days"
+      - "${RETENTION_DAYS:-14}"
+      # A = passthrough, B = rules (default), C = NPU scoring as in v31, D = pick stages.
+      # D's default stages are the rules plus line diffs (t1), which the model sometimes misreads.
+      - "--default-arm"
+      - "${GATEWAY_ARM:-B}"
+      - "--default-stages"
+      - "${GATEWAY_STAGES:-t1,t2,rules}"
+      - "--telemetry"
+      - "${TELEMETRY:-0}"
+      # off | shadow | active. Needs --profile npu.
+      - "--watch-mode"
+      - "${WATCH_MODE:-off}"
+      # Applied only when WATCH_MODE=active: none (default) | auto | custom text.
+      - "--watch-end-message"
+      - "${WATCH_END_MESSAGE:-none}"
+      # The next four apply when the NPU scores tool outputs (C, or D with t3).
       - "--prune-threshold"
       - "${PRUNE_THRESHOLD:-0.15}"
       - "--rel-peak-topk"
@@ -126,12 +150,8 @@ services:
       - "${REL_PEAK_RATIO:-1.65}"
       - "--rubric"
       - "${PRUNE_RUBRIC:-en}"
-      - "--enable-prune"
-      - "1"
-      - "--enable-route"
-      - "0"
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8081/gateway/health || exit 1"]
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${GATEWAY_PORT:-8081}/gateway/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10

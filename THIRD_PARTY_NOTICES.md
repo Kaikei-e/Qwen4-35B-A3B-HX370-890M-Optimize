@@ -83,6 +83,7 @@ The optional [`npu/`](docs/npu-hybrid.md) sidecar is completely separate from th
 
 ### `ROCm/FastFlowLM` (`v1.0.18`, MIT License)
 - **Repository**: https://github.com/ROCm/FastFlowLM
+- **Attribution**: Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM) (credited as requested by the upstream README).
 - **Build-Time Fetch Only**: `npu/Dockerfile.flm` downloads the official `fastflowlm_1.0.18_ubuntu26.04_amd64.deb` release directly from GitHub Releases and verifies its SHA-256 digest (`1e48b3e9afeb669571da2a1d2848b0b7a7165bdd5dbd8e8253b57cd2c4ad3559`). FastFlowLM's third-party component notices are distributed inside its upstream repository (`THIRD_PARTY_NOTICES.txt`).
 
 #### Verbatim MIT License Notice (`ROCm/FastFlowLM`)
@@ -111,7 +112,9 @@ SOFTWARE.
 ```
 
 ### Provenance of `npu/gateway/`
-- The gateway is an independent implementation, not a clean-room one: FastFlowLM's MIT-licensed source was read to confirm the HTTP field names and limits of `/v1/systemone`. No FastFlowLM code, comments, or prompts are copied.
+- The gateway is an independent implementation, not a clean-room one: FastFlowLM's MIT-licensed source was read to confirm the HTTP field names and limits of `/v1/systemone`, and `llama.cpp`'s MIT-licensed server source and documentation to confirm request fields (`reasoning_budget_tokens`, `reasoning_budget_message`, `speculative.n_max`) and `/v1/chat/completions/control`. No code, comments, or prompts from either project are copied.
+- Compatibility handling for agent tool formats (preserving `<untrusted_tool_result>` wrappers, bypassing instruction/schema tools, and wrapping saved lines at 1,800 Unicode codepoints for clients with a 2,000-character per-line cap) is an independent implementation written against observed wire shapes; no code, comments, or prompts from `NousResearch/hermes-agent` (MIT License) or any other agent framework are copied, and no endorsement is implied.
+- `line_diff.hpp` is written for this project from the algorithm in Myers (1986), listed in [section 7](#7-ideas-and-references).
 - `sha256.hpp` is implemented from NIST FIPS 180-4. An earlier revision (commit `1c369c1`) closely resembled Brad Conte's public-domain [`crypto-algorithms`](https://github.com/B-Con/crypto-algorithms) in its buffering and padding; that code has been replaced.
 
 ### Host AMD XDNA / XRT Driver & Libraries (Host-Supplied, Not Bundled)
@@ -124,7 +127,7 @@ SOFTWARE.
 - **`LiquidAI/d1-3B`** (converted as **`FastFlowLM/D1-3B-NPU2`**) — **LFM Open License v1.0 (`lfm1.0`)**
   - Upstream: https://huggingface.co/LiquidAI/d1-3B
   - NPU2 conversion: https://huggingface.co/FastFlowLM/D1-3B-NPU2 (License text: https://huggingface.co/FastFlowLM/D1-3B-NPU2/blob/main/LICENSE)
-- **Important License Distinction:** Unlike the MIT / Apache-2.0 components in this repository, **LFM Open License v1.0** (Licensor: Liquid AI, Inc.) permits free use for research, non-commercial use, Qualified Non-Profit Organizations (for non-commercial or research purposes), and commercial entities whose annual revenue is **below $10,000,000 USD**. Commercial entities at or above the **$10,000,000 USD** annual revenue threshold must obtain a separate commercial license from Liquid AI, Inc. This repository's MIT-licensed C++17 gateway (`npu/gateway/`) only calls the HTTP `/v1/systemone` interface and bundles no model weights; users are responsible for reviewing and complying with `LICENSE` before downloading or deploying `d1:2b` or `d1:3b`.
+- **Important License Distinction:** Unlike the MIT / Apache-2.0 components in this repository, **LFM Open License v1.0** (Licensor: Liquid AI, Inc.; Apache-2.0-derived with a revenue threshold) permits free use for research, non-commercial use, Qualified Non-Profit Organizations (for non-commercial or research purposes), and commercial entities whose annual gross revenue — **aggregated across parent, subsidiary, and affiliated entities under 50%+ common control** — is **below $10,000,000 USD**. Commercial entities at or above the **$10,000,000 USD** aggregate annual revenue threshold must obtain a separate commercial license from Liquid AI, Inc. Redistribution of the models or derivatives also requires preserving copyright, `NOTICE`, and modification notices per Section 4 of the license. This repository's MIT-licensed C++17 gateway (`npu/gateway/`) only calls the HTTP `/v1/systemone` interface and bundles no model weights; users are responsible for reviewing and complying with `LICENSE` before downloading or deploying `d1:2b` or `d1:3b`.
 
 ---
 
@@ -136,3 +139,22 @@ SOFTWARE.
 - **Perplexity / KLD Evaluation Corpora**:
   - The reference 80K-token paired certification scores reported in `README.md` were measured locally against non-redistributed corpora (including a Japanese news dataset subject to CC BY-ND redistribution restrictions and local source trees).
   - External users reproducing perplexity/KLD gates should supply authorized public corpora directly (e.g., Japanese Wikipedia, Aozora Bunko, WikiText-2, and the `llama.cpp` source tree).
+
+---
+
+## 7. Ideas and References
+
+The gateway in `npu/gateway/` uses or was informed by the following published work. Only ideas are used; no code, text, or data from these sources is included.
+
+| Source | Relation to this project |
+|---|---|
+| Eugene W. Myers, *An O(ND) Difference Algorithm and Its Variations*, Algorithmica 1, 1986 | Algorithm behind the optional line diffs |
+| E. S. Page, *Continuous Inspection Schemes*, *Biometrika* 41, 1954 | CUSUM change-point statistic used in the optional reasoning watcher |
+| C. J. Clopper and E. S. Pearson, *The Use of Confidence or Fiducial Limits Illustrated in the Case of the Binomial*, *Biometrika* 26, 1934 | Exact binomial confidence intervals used in benchmark gating |
+| *SWE-Pruner*, Yuhang Wang et al., 2026 ([arXiv:2601.16746](https://arxiv.org/abs/2601.16746)) | Pruning context by what the agent is currently looking for |
+| *TraceLite*, Jingyu Xiao et al., 2026 ([arXiv:2610.28612](https://arxiv.org/abs/2610.28612)) | Removing redundancy from agent histories |
+| *The Hidden Costs of Forgetting*, Fernando Vallecillos-Ruiz et al., 2026 ([arXiv:2610.35496](https://arxiv.org/abs/2610.35496)) | Why editing history can cost more once prompt caching is counted |
+| *SOMA*, Ruizhi Qian et al., 2026 ([arXiv:2610.26793](https://arxiv.org/abs/2610.26793)) | A small model that monitors a larger one and steps in |
+| Conformal prediction for RAG context, Debashish Chakraborty et al., 2025 ([arXiv:2511.17908](https://arxiv.org/abs/2511.17908)) | Calibrated thresholds (not in use) |
+| *Batch Calibration*, Han Zhou et al., 2023 / ICLR 2024 ([arXiv:2309.17249](https://arxiv.org/abs/2309.17249)) | Two-question calibration (tested, no gain) |
+| `NousResearch/hermes-agent` (MIT License), [issue #90949](https://github.com/NousResearch/hermes-agent/issues/90949), reported by `xlionjuan` | The hazard of referring to an earlier output that history compaction has removed; also informs compatibility with untrusted-output wrappers and per-line `read_file` caps |

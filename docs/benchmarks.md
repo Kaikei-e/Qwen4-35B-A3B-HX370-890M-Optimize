@@ -63,6 +63,8 @@ Limits of this comparison:
 
 ## 4. Optional XDNA 2 NPU Hybrid (`d1:2b` / `d1:3b`) & UMA Contention
 
+> These are `v31` results, where the NPU scored every long tool output. In `v32` that is mode `C`; the default is now [rules only](#5-tool-output-gateway-v32).
+
 Measured on the same Ryzen AI 9 HX 370 host with the opt-in [`npu/`](npu-hybrid.md) stack (`ROCm/FastFlowLM v1.0.18` on `/dev/accel/accel0` + `npu/gateway/` C++17 proxy on `:8081` forwarding to `v30` `qwen4` on `:8080`).
 
 > **Scope & Provenance Note:** These results apply only to agent turns with long, noisy `role: "tool"` outputs and were measured on local synthetic agent suites (50-case pruning, 10-case zero-keyword adversarial `adv10`, 18-case stratified ABBA E2E, and 5-turn KV prefix reuse), not an external benchmark such as SWE-bench. These suites are not included in this repository. `d1:2b`/`d1:3b` weights are governed by **LFM Open License v1.0** (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#5-opt-in-xdna-2-npu-runtime--decision-models-not-bundled)).
@@ -119,6 +121,109 @@ Limits of this comparison:
 - **All `v31` runs came before all `v0` runs**, in one hour on the same machine, not interleaved as ABBA.
 - **The first short-prompt run on each side reused a cached prompt**, which accounts for the lowest value in most ranges.
 - **Answer quality was not scored here.** See section 4.1 for what pruning costs in recall.
+
+## 5. Tool-Output Gateway (v32)
+
+Measured on 2027-01-01 on the same machine, with the `v30` server on `:8080`. See [npu-hybrid.md](npu-hybrid.md) for what each mode does.
+
+### 5.1 Agent Tasks
+
+12 synthetic tasks with several turns and real tool calls in a local sandbox: fixing code and rerunning tests, searching logs in Japanese and English, reading web pages, and editing files. Each mode ran every task 3 times, one at a time, in rotating order.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/gateway-dark.svg">
+    <img src="images/gateway-light.svg" width="520" alt="Total seconds for 12 tasks, 3 runs each. No gateway 1,002. v31 NPU scoring 727. v32 NPU scoring 716. v32 rules only, the default, 675.">
+  </picture>
+</p>
+
+| Mode | Total time | Median task | Prompt tokens computed | Tool calls | Passed | NPU time |
+|---|---:|---:|---:|---:|---:|---:|
+| `A`: no gateway | `1,001.9 s` | `23.67 s` | `308,914` | `105` | `36/36` | — |
+| **`B`: rules (default)** | **`674.8 s` (`1.48×`)** | **`17.26 s`** | **`114,161` (`-63.0%`)** | `111` | **`36/36`** | **`0 s`** |
+| `C`: `v31` NPU scoring | `727.2 s` (`1.38×`) | `21.83 s` | `105,336` | `122` | `34/36` | `64.1 s` |
+| `D`: `v32` NPU scoring | `716.2 s` (`1.40×`) | `17.33 s` | `102,798` | `114` | `35/36` | `24.6 s` |
+
+- **Half of the tasks got faster.** With rules, six tasks ran 1.4 to 3.0 times as fast. The other six took between 7% less and 9% more time, because the gateway cut little or nothing that the model had to read.
+- **The model rarely needed the full text.** With rules it went back to the stored copy 2 times for 41 cuts.
+- **Both failures in mode `C` were the same task.** The line with the answer was cut, and `v31` leaves no path to the full text.
+
+### 5.1b Holdout Web & Instruction-Tool Suite (`v32.1`)
+
+To check real-world agent payload shapes not covered by the 12 tasks above, we ran a separate 10-task synthetic holdout suite (`n=2` ABBA, 20 trials per mode, unique per-trial session nonces to prevent cross-trial `--cache-disk` reuse): 4 search-result arrays (`<untrusted_tool_result>` + 16–18 JSON items in `data.web[]`, allowing `web_search → web_extract` follow-ups), 4 single-line 13–15 KB web page extracts (`<untrusted_tool_result>` + `results[].content`), and 2 large instruction/schema tools (`skill_view` and `tool_describe`, which must pass through unchanged).
+
+| Subset (trials per mode) | `A`: no gateway | `v32.1` rules (`t0+t2+rules`) | Change | Passed (`A` / rules) |
+|---|---:|---:|---:|---:|
+| **Pruned web tasks (8 tasks, 16 trials)** | **`273.5 s`** (`88,665` tok, `21` tools) | **`209.9 s`** (`35,895` tok, `19` tools) | **`1.30×`** (`-23.2%`, `-59.5%` tok) | **`16/16` / `16/16`** |
+| — `web_search` (4 tasks, 8 trials) | `167.9 s` (`53,677` tok) | `120.7 s` (`19,968` tok) | `1.39×` (`-62.8%` tok) | `8/8` / `8/8` |
+| — `web_extract` (4 tasks, 8 trials) | `105.6 s` (`34,988` tok) | `89.2 s` (`15,927` tok) | `1.18×` (`-54.5%` tok) | `8/8` / `8/8` |
+| Protected instruction tools (2 tasks, 4 trials) | `94.4 s`* (`27,077` tok) | `67.6 s` (`27,138` tok) | `~1.00×` excl. outlier* | `4/4` / `4/4` (`0` stubs) |
+| All 10 tasks combined (20 trials) | `367.9 s`* (`115,742` tok) | `277.5 s` (`63,033` tok) | `1.33×`* (`-45.5%` tok) | `20/20` / `20/20` |
+
+*\*Outlier disclosure: one `A` run on bypassed `skill_view` took `47.17 s` (the other three runs across `A` and rules took `18.84–19.51 s` on identical token counts). Because that single stochastic spike accounts for 31% of the 10-task gap, the **8 pruned web tasks (`1.30×`, `-59.5%` prompt tokens)** are the primary figure.*
+
+- **Format & line-cap checks:** In direct `/gateway/prune` probes, `web_extract` shrank by `-78.2%` (`16,685 → 3,644` chars) and `web_search` by `-70.3%` (`9,312 → 2,768` chars) while preserving `<untrusted_tool_result>` open/close tags; `skill_view` passed byte-identically (`14,567 → 14,567`). Across all 19 stored `.txt` files created in the live run, the longest line was `1,016` characters (`<= 1,800` limit, `0` simulated 2,000-char truncations). The model needed `0` re-reads in this run (fallback `read_file` recovery was verified in the harness self-test and C++ unit/E2E suite).
+
+### 5.2 Required Details Kept
+
+The same 50 synthetic tool outputs as in section 4.1, without the language model. "Dropped" means a string needed for the answer was missing after shortening.
+
+| Mode | Dropped | Text removed | NPU calls | Median NPU time |
+|---|---:|---:|---:|---:|
+| **Rules** | **`0/50`** | `55.7%` | `0` | — |
+| `v31` NPU scoring | `1/50` | `67.6%` | `50` | `1,145 ms` |
+| `v32` NPU scoring | `0/50` | `51.0%` | `34` | `674 ms` |
+
+With 0 drops in 50 cases, the true rate could still be as high as 5.8% (one-sided 95% bound). On the 10 adversarial cases both `v32` modes dropped nothing because they left all 10 unchanged.
+
+### 5.3 Repeated Command as a Diff
+
+**Off by default, because the model misreads some diffs.** No diff was used in the agent tasks above, so this feature has no part in their results.
+
+Speed, with a 400-line test log that is produced twice with one changed line (median of 3 runs, second turn only, reasoning off):
+
+| | Time | Prompt tokens computed | Correct answers |
+|---|---:|---:|---:|
+| Full output | `27.01 s` | `13,638` | `3/3` |
+| Diff | `0.94 s` | `228` | **`0/3`** |
+
+With the diff, the model reported the removed line as the current error.
+
+We then tried the published code with reasoning on: one 160-line test log and six different reruns, one run each. The model had to list every failing test in the last run.
+
+| | Correct | Wrong | Ran another command instead of answering |
+|---|---:|---:|---:|
+| Full output | `5` | `0` | `1` |
+| Diff | `4` | `1` | `1` |
+
+The wrong answer listed a new failure but left out a test that had failed before and was still failing. A diff does not show unchanged lines, so the model has to remember them. The gateway never sends a diff when a request turns reasoning off.
+
+### 5.4 Reasoning Watcher
+
+`d1:2b` reads the reasoning every 256 tokens and can end it early.
+
+| Test | Times it fired | Result |
+|---|---:|---|
+| 40 ordinary questions, log only, trigger level 3.0 | `0` | 39 finished before the first check |
+| 16 hard problems, log only | `2` | Stopping at that point gave the same answer in both cases *(note: one calibration problem scored `0.83` in an earlier tail probe but `0.48` under the live 1,500-token window — a potential miss)* |
+| 16 hard problems, active | `1` | That problem: `1,982 → 1,554` reasoning tokens, `69.3 → 66.7 s`. All 16: median time `-1.0%`, `15/16` correct with and without it |
+| 1 problem, trigger level lowered from 1.5 to 1.0 | `1` | `42.5 → 31.7 s`, same answer. At the default level it did not fire in this setup |
+
+Two matching cases say little about the error rate: the 95% interval for agreement is 16% to 100%.
+
+To probe broader thresholds without guessing, we also ran two follow-up checks in `v32.1`:
+
+1. **Optional closing message (`reasoning_budget_message`, 3-condition paired test, `n=1` per condition × 3 problems):** On `lt_15` (EN, stop at 1,536 chunks), adding a short closing prompt eliminated post-stop re-derivation (`54 → 2` content tokens, `52.9 → 50.3 s`). On `lt_10` (EN, stop at 512), it was slower (`26.7 → 32.8 s`) because prefilling the injected prompt added `~1.1–1.4 s` and the answer grew longer (`184 → 243` tokens). On `lt_03` (JA, stop at 768), both conditions behaved identically (`792` vs `791` chunks, `1,212` vs `1,191 ms`) because `llama-server`'s `--jp-guard-rules` overrides the closing message on Japanese prompts. `WATCH_END_MESSAGE` therefore defaults to `none` (opt-in `auto` or custom text, `active` mode only).
+2. **Offline 256-token cutoff ROC replay (51 cutoff points across the 16 hard-problem shadow traces, `0/51` UTF-8 replacement chars `U+FFFD`):** Evaluating single-step triggers `d1_prob >= threshold` gave peak agreement of `8/9` (`88.9%`, 95% CI `[51.8%, 99.7%]`, mean `+9.6 s` saved) at `0.40`, dropping to `6/8` (`75.0%`) at `0.50`. At `0.60` and `0.70`, agreement was `5/6` (`83.3%`) and `4/5` (`80.0%`) while mean wall time turned **negative (`-2.4 s` and `-4.8 s` slower)** because late stops triggered long post-stop explanations (`lt_14`) or premature wrong answers (`lt_03` at 512 chunks). *(Methodological notes: 5 of 51 replay points finished naturally just before their cutoff due to minor decode variance, including the sole `>=0.80` point `lt_10@768` and `lt_02@1024`; all 51 points ran with `watch_end_message="auto"`; live CUSUM `H=1.5` avoids single-step false positives like `lt_03@512` but fires even later with less room to save time.)*
+
+The watcher remains off by default.
+
+### 5.5 Limits
+
+- **The tasks are synthetic**, were written for this project, and are not in this repository. Expect different gains on your own work.
+- **Passing was scored by pattern matching.** In the first of the three runs the patterns rejected correct answers written as `4,200` or in bold. We fixed them and rescored every mode the same way. Before that, the counts were `34`, `35`, `32`, and `34` of 36 for `A` to `D`.
+- **The first run used an earlier gateway build.** The last two runs, on one build, gave `1.64×` for rules (`668.1 → 408.6 s`) and `1.46×` for `D`.
+- **The published code is not byte-for-byte identical to the `5.1` build.** The 12-task suite in section 5.1 was measured on the `v32.0` build before cleanup and `v32.1` format hardening; the 10-task holdout web/instruction suite in section 5.1b was measured live on the `v32.1` logic, and the published code in `npu/gateway/` passes all unit and 17 E2E checks (`make -C npu/gateway clean all test`). The default also keeps line diffs off for repeated commands (which the `5.1` build allowed but never triggered in those 12 tasks). The 12-task suite was not re-run after the `v32.1` additions.
 
 ## Reproducing Benchmarks with Public Corpora
 
